@@ -1,0 +1,23 @@
+# Build intermediates (the release runtime under build/ IS committed on purpose)
+*.o
+build/test_*
+build-asan/
+
+# Model weights / large binaries
+*.bin
+*.gguf
+
+# IDE / local tool state
+.vscode/
+.idea/
+.mimosa/
+.obsidian/
+.commandcode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temp
+*.log
+/tmp/

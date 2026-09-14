@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        compiler: [gcc, clang]
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential clang libmbedtls-dev
+
+    - name: Build with ${{ matrix.compiler }}
+      env:
+        CC: ${{ matrix.compiler }}
+      run: make clean && make all
+
+    - name: Run tests
+      run: make test
+
+    - name: Build with TLS support
+      env:
+        CC: ${{ matrix.compiler }}
+      run: |
+        make clean
+        make all MBEDTLS_PATH=/usr
+
+    - name: Run demo
+      run: make demo
+
+  sanitizers:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential clang
+
+    - name: Build with AddressSanitizer
+      env:
+        CC: clang
+        CFLAGS: "-fsanitize=address -fno-omit-frame-pointer -g"
+      run: make clean && make all
+
+    - name: Run tests with AddressSanitizer
+      run: make test
+
+    - name: Build with UBSan
+      env:
+        CC: clang
+        CFLAGS: "-fsanitize=undefined -fno-omit-frame-pointer -g"
+      run: make clean && make all
+
+    - name: Run tests with UBSan
+      run: make test
+
+  lint:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cppcheck
+
+    - name: Run cppcheck
+      run: |
+        set -o pipefail
+        cppcheck --enable=all --suppress=missingIncludeSystem \
+          --error-exitcode=1 \
+          -I include \
+          src/ include/ tests/ 2>&1 | head -50

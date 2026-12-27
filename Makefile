@@ -13,7 +13,7 @@ HELP_OBJS := $(BUILD)/llama2c_layout.o $(BUILD)/expert_cache.o $(BUILD)/gguf.o $
 PLUGINS  := kernel_ref kernel_avx2 model_llama2c model_moesyn model_mla model_moe_gguf tok_byte tok_bpe tok_gguf sampler_basic loop_generate bench_generate io_cli io_http cache_response loop_batch
 TESTS    := test_core test_kernels test_avx2 test_quant test_mxfp4 test_moe test_mla test_gguf test_tokgguf test_bench test_kv test_pipeline test_http test_chat_template test_e2e test_json test_kv_cache test_kvpool test_mem_pool test_batch test_prefill
 
-VERSION := 0.1.1
+VERSION := 0.1.2
 ARCHIVE := prism-v$(VERSION)-linux-x86_64
 RUNTIME := $(BUILD)/prism $(BUILD)/pack_model $(foreach p,$(PLUGINS),$(PLUGDIR)/libprism_$(p).so)
 
@@ -124,6 +124,6 @@ dist: release
 	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
 	    --transform='s,^,$(ARCHIVE)/,' -czf dist/$(ARCHIVE).tar.gz \
 	    LICENSE LICENSE.mbedtls README.md RELEASE.md benchmarks/README.md benchmarks/generation.csv \
-	    benchmarks/decode.csv benchmarks/kernels.csv tools/fetch_models.sh \
+	    benchmarks/decode.csv benchmarks/kernels.csv benchmarks/flame-15m-avx2.svg tools/fetch_models.sh \
 	    tools/benchmark.py tools/check_models.py $(RUNTIME)
 	cd dist && sha256sum $(ARCHIVE).tar.gz > $(ARCHIVE).tar.gz.sha256

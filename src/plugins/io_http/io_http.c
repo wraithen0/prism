@@ -3,6 +3,7 @@
 
 #include "chat_template.h"
 #include "io_http_json.h"
+#include "../cache_response/cache_response.h"
 #include "io_http_security.h"
 #include "io_http_sse.h"
 #include "io_http_tls.h"
@@ -23,17 +24,6 @@
 
 #define POLL_SLICE_MS 100
 
-typedef struct {
-    uint32_t abi;
-    int (*lookup)(void *st, const char *prompt, const char *model,
-                  double temperature, int max_tokens,
-                  char **response, size_t *response_len);
-    int (*store)(void *st, const char *prompt, const char *model,
-                 double temperature, int max_tokens,
-                 const char *response, size_t response_len);
-    void (*stats)(void *st, long long *hits, long long *misses,
-                  size_t *entries, size_t *memory);
-} cache_response_iface_t;
 
 static pthread_mutex_t g_gen_mutex = PTHREAD_MUTEX_INITIALIZER;
 

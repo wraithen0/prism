@@ -137,3 +137,12 @@ The fixed runtime matches llama.cpp's greedy continuation for both prompts.
 Only the instruction-formatted prompt produced `Billing.`. GGUF uses per-token
 prefill even when the loop requests a batch. The cache-off check disables
 prefix reuse, not the model's internal attention state.
+
+## v0.1.2 sample profile
+
+[flame-15m-avx2.svg](flame-15m-avx2.svg) is a 2 kHz frame-pointer sample of
+TinyStories 15M, AVX2, one thread, 768 greedy tokens. `perf record` was denied
+at `perf_event_paranoid=2`; the stacks come from a per-thread `SIGPROF`
+sampler folded with FlameGraph. 762 of 842 samples are `dotv_f32._omp_fn.0`.
+A paired-row rewrite and a 16-row prefetch were not faster than the current
+loop on this CPU, so neither shipped.

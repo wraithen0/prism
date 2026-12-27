@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "prism/prism.h"
+#include "cache_response.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -165,9 +166,10 @@ static int is_deterministic(double temperature) {
     return temperature == 0.0;
 }
 
-static int do_cache_lookup(cache_t *c, const char *prompt, const char *model,
+static int do_cache_lookup(void *st, const char *prompt, const char *model,
                            double temperature, int max_tokens,
                            char **response, size_t *response_len) {
+    cache_t *c = st;
     if (!c->enabled) return -1;
 
     pthread_mutex_lock(&c->lock);
@@ -213,9 +215,10 @@ static int do_cache_lookup(cache_t *c, const char *prompt, const char *model,
     return 0;
 }
 
-static int do_cache_store(cache_t *c, const char *prompt, const char *model,
+static int do_cache_store(void *st, const char *prompt, const char *model,
                           double temperature, int max_tokens,
                           const char *response, size_t response_len) {
+    cache_t *c = st;
     if (!c->enabled || response_len == 0) return -1;
 
     if (response_len > c->max_memory / 4) return -1;
@@ -274,8 +277,9 @@ static void do_cache_free(cache_t *c) {
     pthread_mutex_destroy(&c->lock);
 }
 
-static void do_cache_stats(cache_t *c, long long *hits, long long *misses,
+static void do_cache_stats(void *st, long long *hits, long long *misses,
                            size_t *entries, size_t *memory) {
+    cache_t *c = st;
     pthread_mutex_lock(&c->lock);
     if (hits) *hits = c->stats.hits;
     if (misses) *misses = c->stats.misses;
@@ -289,25 +293,12 @@ typedef struct {
     cache_t cache;
 } CachePlugin;
 
-typedef struct {
-    uint32_t abi;
-    int (*lookup)(void *st, const char *prompt, const char *model,
-                  double temperature, int max_tokens,
-                  char **response, size_t *response_len);
-    int (*store)(void *st, const char *prompt, const char *model,
-                 double temperature, int max_tokens,
-                 const char *response, size_t response_len);
-    void (*stats)(void *st, long long *hits, long long *misses,
-                  size_t *entries, size_t *memory);
-} cache_response_iface_t;
-
-#define CAST_FN(f, t) ((t)(void(*)(void))(f))
 
 static cache_response_iface_t CACHE_IFACE = {
     .abi = PRISM_ABI,
-    .lookup = CAST_FN(do_cache_lookup, int (*)(void*, const char*, const char*, double, int, char**, size_t*)),
-    .store = CAST_FN(do_cache_store, int (*)(void*, const char*, const char*, double, int, const char*, size_t)),
-    .stats = CAST_FN(do_cache_stats, void (*)(void*, long long*, long long*, size_t*, size_t*)),
+    .lookup = do_cache_lookup,
+    .store = do_cache_store,
+    .stats = do_cache_stats,
 };
 
 static int plugin_init(prism_plugin *self, prism_host *host) {

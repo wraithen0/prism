@@ -177,18 +177,29 @@ static int lp_generate(void *st, const char *prompt, int max_new) {
     Loop *l = st;
     prism_host *h = l->host;
     const prism_model_meta *meta = l->mi->meta(l->mst);
+    if (!meta || meta->vocab_size <= 0 || meta->seq_len <= 0) {
+        h->log(h, PRISM_LOG_ERROR, "loop: no loaded model with valid vocabulary and context length");
+        return -1;
+    }
     int vocab = meta->vocab_size, seq = meta->seq_len;
 
     int bos = l->ti->bos(l->tst);
     int bos_mode = (int)h->cfg_int(h, "generate.bos", -1);
     int use_bos = bos_mode == 1 || (bos_mode == -1 && bos >= 0);
+    if (use_bos && (bos < 0 || bos >= vocab)) {
+        h->log(h, PRISM_LOG_ERROR, "loop: requested BOS token is unavailable or out of vocabulary");
+        return -1;
+    }
 
     if (!l->ids) {
         l->ids = malloc((size_t)seq * sizeof(int));
         if (!l->ids) { h->log(h, PRISM_LOG_ERROR, "loop: out of memory"); return -1; }
     }
     int n = prompt ? l->ti->encode(l->tst, prompt, l->ids + use_bos, seq - 1) : 0;
-    if (n < 0) { h->log(h, PRISM_LOG_ERROR, "loop: prompt too long (max %d tokens)", seq - 1); return -1; }
+    if (n < 0) {
+        h->log(h, PRISM_LOG_ERROR, "loop: cannot encode prompt (maximum %d tokens)", seq - 1);
+        return -1;
+    }
     if (use_bos) l->ids[0] = bos;
     n += use_bos;
     if (n == 0) return 0;
@@ -249,7 +260,7 @@ static int lp_generate(void *st, const char *prompt, int max_new) {
     for (int i = kv_hit > 0 ? kv_hit - 1 : 0; i < n; ) {
         int cnt = n - i;
         if (cnt > l->batch) cnt = l->batch;
-        if (pos + cnt > seq) cnt = seq - pos;
+        if (cnt > seq - pos) cnt = seq - pos;
         int rc = -1;
         if (cnt > 1 && l->mi2) {
             for (int j = 0; j < cnt; j++) l->bpos[j] = pos + j;
@@ -276,8 +287,12 @@ static int lp_generate(void *st, const char *prompt, int max_new) {
     int produced = 0;
     while (produced < max_gen) {
         int next = l->si->sample(l->sst, logits, vocab);
+        if (next < 0 || next >= vocab) {
+            h->log(h, PRISM_LOG_ERROR, "loop: sampler returned invalid token %d", next);
+            return -1;
+        }
         int plen = 0;
-        const char *piece = next >= 0 ? l->ti->decode(l->tst, next, &plen) : NULL;
+        const char *piece = next == eos ? NULL : l->ti->decode(l->tst, next, &plen);
         prism_token_evt ev = { next, piece, piece ? plen : 0, pos };
         h->emit(h, "token", &ev);
         produced++;

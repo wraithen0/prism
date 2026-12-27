@@ -2,6 +2,8 @@
 #include "prism/prism.h"
 
 #include <fcntl.h>
+#include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,14 +25,26 @@ void attention_scores_batched(const prism_kernels *k, const float *Q, const floa
 enum { PREFILL_BATCH_MAX = 64 };
 
 enum { PDT_TOK = 0, PDT_WQ, PDT_WK, PDT_WV, PDT_WO, PDT_W1, PDT_W2, PDT_W3, PDT_WCLS, PDT_COUNT };
+enum { DT_F32, DT_Q8, DT_Q4 };
+enum { LAYER_MATRICES = PDT_W3 - PDT_WQ + 1 };
+
+typedef struct {
+    const float *data;
+    float *converted;
+    uint8_t dtype;
+} Matrix;
+
+typedef struct {
+    const float *attn_norm, *ffn_norm;
+    Matrix matrix[LAYER_MATRICES];
+} GgufLayer;
 
 typedef struct {
     const float *tok_emb, *rms_att, *wq, *wk, *wv, *wo;
     const float *rms_ffn, *w1, *w2, *w3, *rms_final, *wcls;
     uint8_t dt[PDT_COUNT];
 
-    const float **wq_arr, **wk_arr, **wv_arr, **wo_arr;
-    const float **w1_arr, **w2_arr, **w3_arr;
+    const float *layer_att_norm, *layer_ffn_norm;
 } Weights;
 
 typedef struct {
@@ -47,11 +61,10 @@ typedef struct {
 
     float *bx, *bxn, *bqn, *bo, *bq, *bkk, *bvv, *bh1, *bh3, *bsc;
     int batch_cap;
-    float *norm_buf;
-    float *wcls_conv;
-
+    float rope_base, rms_epsilon;
+    Matrix gguf_embedding, gguf_output;
     prism_gguf *gguf;
-    prism_gguf_weights weights;
+    GgufLayer *gguf_layers;
     void *map;
     size_t map_size;
     int dim, hidden, n_layers, n_heads, n_kv, seq_len, head_size, kv_dim, kv_mul, vocab;
@@ -77,16 +90,23 @@ static void model_unload(void *st) {
     m->bx = m->bxn = m->bqn = m->bo = m->bq = NULL;
     m->bkk = m->bvv = m->bh1 = m->bh3 = m->bsc = NULL;
     m->batch_cap = 0;
-    free(m->norm_buf);
-    m->norm_buf = NULL;
-    free(m->wcls_conv);
-    m->wcls_conv = NULL;
+    free(m->gguf_embedding.converted);
+    free(m->gguf_output.converted);
+    m->gguf_embedding = m->gguf_output = (Matrix){0};
+    if (m->gguf_layers) {
+        for (int l = 0; l < m->n_layers; l++)
+            for (int i = 0; i < LAYER_MATRICES; i++)
+                free(m->gguf_layers[l].matrix[i].converted);
+        free(m->gguf_layers);
+        m->gguf_layers = NULL;
+    }
     if (m->gguf) prism_gguf_close(m->gguf);
     if (m->map) munmap(m->map, m->map_size);
     m->gguf = NULL;
     memset(&m->w, 0, sizeof m->w);
     m->kcache_bytes = 0;
     m->map = NULL; m->map_size = 0; m->loaded = 0;
+    m->meta = (prism_model_meta){0};
 }
 
 static void dequant_row_q8(float *dst, const uint8_t *src, int n) {
@@ -112,7 +132,7 @@ static void dequant_row_q4(float *dst, const uint8_t *src, int n) {
 }
 
 static void dequant_row_q6_K(float *dst, const uint8_t *src, int n) {
-    for (int blk = 0; blk + 256 <= n; blk += 256) {
+    for (int blk = 0; blk < n; blk += 256) {
         const uint8_t *b = src + (size_t)(blk / 256) * 210;
         float d = prism_f16_to_f32((uint16_t)(b[208] | (b[209] << 8)));
         const uint8_t *ql = b, *qh = b + 128;
@@ -135,15 +155,15 @@ static void dequant_row_q6_K(float *dst, const uint8_t *src, int n) {
     }
 }
 
-static void dequant_row_f16(float *dst, const uint16_t *src, int n) {
-    for (int i = 0; i < n; i++) dst[i] = prism_f16_to_f32(src[i]);
-}
-
-static void model_dequant_row(float *dst, const void *src, int dt, int n) {
-    if (dt == 1) dequant_row_q8(dst, src, n);
-    else if (dt == 2) dequant_row_q4(dst, src, n);
-    else if (dt == 3) dequant_row_f16(dst, src, n);
-    else memcpy(dst, src, (size_t)n * 4);
+static void dequant_row_q4_1(float *dst, const uint8_t *src, int n) {
+    for (int b = 0; b < n; b += 32, src += 20) {
+        float d = prism_f16_to_f32(src[0] | ((uint16_t)src[1] << 8));
+        float m = prism_f16_to_f32(src[2] | ((uint16_t)src[3] << 8));
+        for (int i = 0; i < 16; i++) {
+            dst[b + i] = d * (float)(src[4 + i] & 0xF) + m;
+            dst[b + 16 + i] = d * (float)(src[4 + i] >> 4) + m;
+        }
+    }
 }
 
 static int model_finish(Model *m) {
@@ -154,9 +174,9 @@ static int model_finish(Model *m) {
         .n_layers = m->n_layers, .n_heads = m->n_heads, .n_kv_heads = m->n_kv,
         .seq_len = m->seq_len, .shared_classifier = m->w.wcls == m->w.tok_emb,
     };
-    m->x = malloc(dim * 4); m->xb = malloc(dim * 4); m->xb2 = malloc(dim * 4);
-    m->hb = malloc(hidden * 4); m->hb2 = malloc(hidden * 4);
-    m->q = malloc(dim * 4); m->k = malloc(m->kv_dim * 4); m->v = malloc(m->kv_dim * 4);
+    m->x = malloc((size_t)dim * 4); m->xb = malloc((size_t)dim * 4); m->xb2 = malloc((size_t)dim * 4);
+    m->hb = malloc((size_t)hidden * 4); m->hb2 = malloc((size_t)hidden * 4);
+    m->q = malloc((size_t)dim * 4); m->k = malloc((size_t)m->kv_dim * 4); m->v = malloc((size_t)m->kv_dim * 4);
     m->att = malloc((size_t)m->n_heads * m->seq_len * 4);
     m->logits = malloc((size_t)m->vocab * 4);
 
@@ -167,13 +187,15 @@ static int model_finish(Model *m) {
                     "model: model.kv_q8 requested but kv_dim %d is not a multiple of 32; using f32 KV",
                     m->kv_dim);
     }
+    size_t kv_row = m->kv_q8 ? prism_q8_row_bytes(m->kv_dim) : (size_t)m->kv_dim * 4;
+    if (__builtin_mul_overflow((size_t)m->n_layers * m->seq_len, kv_row, &m->kcache_bytes) ||
+        m->kcache_bytes > PTRDIFF_MAX) {
+        h->log(h, PRISM_LOG_ERROR, "model: KV cache dimensions are too large");
+        return -1;
+    }
     if (m->kv_q8) {
-        size_t rb = prism_q8_row_bytes(m->kv_dim);
-        m->kcache_bytes = (size_t)m->n_layers * m->seq_len * rb;
-        m->kb = malloc(m->kv_dim * 4);
-        m->vb = malloc(m->kv_dim * 4);
-    } else {
-        m->kcache_bytes = (size_t)m->n_layers * m->seq_len * m->kv_dim * 4;
+        m->kb = malloc((size_t)m->kv_dim * 4);
+        m->vb = malloc((size_t)m->kv_dim * 4);
     }
     m->kcache = malloc(m->kcache_bytes);
     m->vcache = malloc(m->kcache_bytes);
@@ -181,19 +203,14 @@ static int model_finish(Model *m) {
         !m->att || !m->logits || !m->kcache || !m->vcache ||
         (m->kv_q8 && (!m->kb || !m->vb))) {
         h->log(h, PRISM_LOG_ERROR, "model: out of memory");
-        model_unload(m);
         return -1;
     }
     m->loaded = 1;
     model_reset(m);
     h->log(h, PRISM_LOG_INFO,
-           "model: llama arch dim=%d layers=%d heads=%d kv_heads=%d vocab=%d seq=%d%s "
-           "(q8 tensors: %d/%d)",
+           "model: llama arch dim=%d layers=%d heads=%d kv_heads=%d vocab=%d seq=%d%s",
            dim, m->n_layers, m->n_heads, m->n_kv, m->vocab, m->seq_len,
-           m->meta.shared_classifier ? " shared_classifier" : "",
-           m->w.dt[0] + m->w.dt[1] + m->w.dt[2] + m->w.dt[3] + m->w.dt[4] + m->w.dt[5] +
-               m->w.dt[6] + m->w.dt[7] + m->w.dt[8],
-           PDT_COUNT);
+           m->meta.shared_classifier ? " shared_classifier" : "");
     return 0;
 }
 
@@ -333,155 +350,224 @@ static int load_pack(Model *m, const char *path) {
     return model_finish(m);
 }
 
-static int dt_from_gguf(int t) {
-    switch (t) {
-    case PRISM_GGUF_T_F32: return 0;
-    case PRISM_GGUF_T_Q8_0: return 1;
-    case PRISM_GGUF_T_Q4_0: return 2;
-    case PRISM_GGUF_T_F16: return 3;
-    default: return -1;
+static int gguf_dim(Model *m, const char *key, int fallback, int *out) {
+    long long v = fallback;
+    if (prism_gguf_get_i64(m->gguf, key, &v) < 0 || v < 1 || v > INT_MAX) {
+        m->host->log(m->host, PRISM_LOG_ERROR, "model: missing or invalid GGUF integer '%s'", key);
+        return -1;
     }
+    *out = (int)v;
+    return 0;
 }
 
-static int gg(const Model *m, prism_gguf *g, const char *name, const float **dst, int *dt,
-              long long want_ne0, long long want_ne1, int allow_f16) {
+static int gguf_positive_float(Model *m, const char *key, float fallback, float *out) {
+    double v = fallback;
+    if (prism_gguf_get_f64(m->gguf, key, &v) < 0 || !(v > 0 && v <= FLT_MAX) || (float)v == 0) {
+        m->host->log(m->host, PRISM_LOG_ERROR, "model: invalid GGUF float '%s'", key);
+        return -1;
+    }
+    *out = (float)v;
+    return 0;
+}
+
+static int gguf_tensor(Model *m, const char *name, int cols, int rows, int optional,
+                       prism_gguf_tensor_info *t) {
+    int rc = prism_gguf_tensor_get(m->gguf, name, t);
     prism_host *h = m->host;
-    const void *p;
-    int ty;
-    long long n0, n1;
-    int rc = prism_gguf_tensor(g, name, &p, &ty, &n0, &n1);
-    if (rc == -1) { h->log(h, PRISM_LOG_ERROR, "model: gguf missing tensor '%s'", name); return -1; }
-    if (rc == -2 || dt_from_gguf(ty) < 0 || (ty == PRISM_GGUF_T_F16 && !allow_f16)) {
-        h->log(h, PRISM_LOG_ERROR, "model: gguf tensor '%s': unsupported dtype %d", name, ty);
+    if (rc == 1 && optional) return 1;
+    if (rc == 1) h->log(h, PRISM_LOG_ERROR, "model: GGUF missing tensor '%s'", name);
+    else if (rc == -2)
+        h->log(h, PRISM_LOG_ERROR, "model: GGUF tensor '%s': unsupported dtype %d", name, t->type);
+    else if (rc < 0)
+        h->log(h, PRISM_LOG_ERROR, "model: GGUF tensor '%s': invalid storage (bounds, alignment, overlap or quantized row)", name);
+    else {
+        int logical_rank = rows ? 2 : 1;
+        int rank = t->rank;
+        while (rank > logical_rank && t->ne[rank - 1] == 1) rank--;
+        if (rank == logical_rank && t->ne[0] == cols && (!rows || t->ne[1] == rows)) return 0;
+        h->log(h, PRISM_LOG_ERROR,
+               "model: GGUF tensor '%s': rank %d shape %lldx%lldx%lldx%lld, expected rank %d shape %dx%d (singleton padding only)",
+               name, t->rank, t->ne[0], t->ne[1], t->ne[2], t->ne[3], logical_rank, cols, rows ? rows : 1);
+    }
+    return -1;
+}
+
+static int gguf_norm(Model *m, const char *name, const float **out) {
+    prism_gguf_tensor_info t;
+    if (gguf_tensor(m, name, m->dim, 0, 0, &t) != 0) return -1;
+    if (t.type != PRISM_GGUF_T_F32) {
+        m->host->log(m->host, PRISM_LOG_ERROR, "model: GGUF norm '%s' must be F32", name);
         return -1;
     }
-    if ((want_ne0 > 0 && n0 != want_ne0) || (want_ne1 > 0 && n1 != want_ne1)) {
-        h->log(h, PRISM_LOG_ERROR, "model: gguf tensor '%s': shape %lldx%lld, expected %lldx%lld",
-               name, n0, n1, want_ne0, want_ne1);
+    *out = t.data;
+    return 0;
+}
+
+static int gguf_matrix(Model *m, const char *name, int cols, int rows, int optional, Matrix *w) {
+    prism_gguf_tensor_info t;
+    int rc = gguf_tensor(m, name, cols, rows, optional, &t);
+    if (rc != 0) return rc;
+    w->data = t.data;
+    switch (t.type) {
+    case PRISM_GGUF_T_F32: return 0;
+    case PRISM_GGUF_T_Q8_0: w->dtype = DT_Q8; return 0;
+    case PRISM_GGUF_T_Q4_0: w->dtype = DT_Q4; return 0;
+    case PRISM_GGUF_T_F16: case PRISM_GGUF_T_BF16: case PRISM_GGUF_T_Q4_1: case PRISM_GGUF_T_Q6_K: break;
+    default:
+        m->host->log(m->host, PRISM_LOG_ERROR, "model: GGUF tensor '%s': unsupported matrix dtype %d", name, t.type);
         return -1;
     }
-    *dst = p;
-    *dt = dt_from_gguf(ty);
+
+    /* Use the existing FP32 kernel for formats without a native matvec. */
+    size_t cells = (size_t)rows * cols;
+    if (cells > PTRDIFF_MAX / sizeof(float) || !(w->converted = malloc(cells * sizeof(float)))) {
+        m->host->log(m->host, PRISM_LOG_ERROR, "model: out of memory converting GGUF tensor '%s'", name);
+        return -1;
+    }
+    if (t.type == PRISM_GGUF_T_F16 || t.type == PRISM_GGUF_T_BF16) {
+        const uint16_t *src = t.data;
+        for (size_t i = 0; i < cells; i++) {
+            if (t.type == PRISM_GGUF_T_F16) w->converted[i] = prism_f16_to_f32(src[i]);
+            else {
+                uint32_t bits = (uint32_t)src[i] << 16;
+                memcpy(&w->converted[i], &bits, sizeof(bits));
+            }
+        }
+    } else {
+        size_t row_bytes = t.bytes / (size_t)rows;
+        for (int r = 0; r < rows; r++) {
+            float *dst = w->converted + (size_t)r * cols;
+            const uint8_t *src = (const uint8_t *)t.data + (size_t)r * row_bytes;
+            if (t.type == PRISM_GGUF_T_Q4_1) dequant_row_q4_1(dst, src, cols);
+            else dequant_row_q6_K(dst, src, cols);
+        }
+    }
+    w->data = w->converted;
+    m->host->log(m->host, PRISM_LOG_DEBUG, "model: GGUF tensor '%s': dtype %d converted to F32", name, t.type);
     return 0;
 }
 
 static int load_gguf(Model *m, const char *path) {
     prism_host *h = m->host;
-    prism_gguf *g = NULL;
-    if (prism_gguf_open(h, path, &g) != 0) return -1;
-    m->gguf = g;
-
+    if (prism_gguf_open(h, path, &m->gguf) != 0) return -1;
+    prism_gguf *g = m->gguf;
     const char *arch = prism_gguf_str(g, "general.architecture", "");
     if (strcmp(arch, "llama") != 0) {
-        h->log(h, PRISM_LOG_ERROR, "model: %s: gguf architecture '%s' not supported (need 'llama')",
+        h->log(h, PRISM_LOG_ERROR, "model: %s: GGUF architecture '%s' not supported by model.llama2c (need 'llama')",
                path, arch);
         return -1;
     }
-    int dim = (int)prism_gguf_i64(g, "llama.embedding_length", 0);
-    int hidden = (int)prism_gguf_i64(g, "llama.feed_forward_length", 0);
-    int nl = (int)prism_gguf_i64(g, "llama.block_count", 0);
-    int nh = (int)prism_gguf_i64(g, "llama.attention.head_count", 0);
-    int nkv = (int)prism_gguf_i64(g, "llama.attention.head_count_kv", nh);
-    int vocab = (int)prism_gguf_i64(g, "llama.vocab_size", 0);
-    if (vocab <= 0) {
-
-        int et;
-        long long cnt;
-        const void *pl;
-        if (prism_gguf_array(g, "tokenizer.ggml.tokens", &et, &cnt, &pl) == 0 && cnt > 0)
-            vocab = (int)cnt;
-    }
-    int seq = (int)prism_gguf_i64(g, "llama.context_length", 0);
-    if (dim <= 0 || hidden <= 0 || nl <= 0 || nh <= 0 || nkv <= 0 || nh % nkv || dim % nh ||
-        vocab <= 0 || seq <= 0) {
-        h->log(h, PRISM_LOG_ERROR, "model: %s: gguf llama metadata missing/invalid", path);
+    long long splits = 1;
+    if (prism_gguf_get_i64(g, "split.count", &splits) < 0 || splits != 1) {
+        h->log(h, PRISM_LOG_ERROR, "model: split GGUF checkpoints are not supported");
         return -1;
     }
-    int head = dim / nh, kv_dim = nkv * head;
-
-    Weights w;
-    memset(&w, 0, sizeof w);
-    {
-        int dt_tok;
-        if (gg(m, g, "token_embd.weight", &w.tok_emb, &dt_tok, dim, vocab, 1)) return -1;
-        w.dt[PDT_TOK] = (uint8_t)dt_tok;
+    if (gguf_dim(m, "llama.embedding_length", 0, &m->dim) ||
+        gguf_dim(m, "llama.feed_forward_length", 0, &m->hidden) ||
+        gguf_dim(m, "llama.block_count", 0, &m->n_layers) ||
+        gguf_dim(m, "llama.attention.head_count", 0, &m->n_heads) ||
+        gguf_dim(m, "llama.attention.head_count_kv", m->n_heads, &m->n_kv) ||
+        gguf_dim(m, "llama.context_length", 0, &m->seq_len) ||
+        gguf_positive_float(m, "llama.rope.freq_base", 10000.0f, &m->rope_base) ||
+        gguf_positive_float(m, "llama.attention.layer_norm_rms_epsilon", 1e-5f, &m->rms_epsilon))
+        return -1;
+    int dim = m->dim, nl = m->n_layers, hidden = m->hidden;
+    if (m->n_heads % m->n_kv || dim % m->n_heads || (dim / m->n_heads) % 2) {
+        h->log(h, PRISM_LOG_ERROR, "model: invalid GGUF head dimensions (embedding=%d heads=%d kv_heads=%d)",
+               dim, m->n_heads, m->n_kv);
+        return -1;
+    }
+    int head = m->head_size = dim / m->n_heads;
+    int kv_dim = m->kv_dim = m->n_kv * head;
+    m->kv_mul = m->n_heads / m->n_kv;
+    const char *scaling = "none";
+    double factor = 1, legacy_scale = 1;
+    if (prism_gguf_get_str(g, "llama.rope.scaling.type", &scaling) < 0 ||
+        prism_gguf_get_f64(g, "llama.rope.scaling.factor", &factor) < 0 ||
+        prism_gguf_get_f64(g, "llama.rope.scale_linear", &legacy_scale) < 0 ||
+        strcmp(scaling, "none") != 0 || factor != 1 || legacy_scale != 1) {
+        h->log(h, PRISM_LOG_ERROR, "model: GGUF RoPE scaling is not supported");
+        return -1;
+    }
+    long long head_meta = head, value_meta = head, rope_meta = head, experts = 0;
+    if (prism_gguf_get_i64(g, "llama.attention.key_length", &head_meta) < 0 ||
+        prism_gguf_get_i64(g, "llama.attention.value_length", &value_meta) < 0 ||
+        prism_gguf_get_i64(g, "llama.rope.dimension_count", &rope_meta) < 0 ||
+        head_meta != head || value_meta != head || rope_meta != head) {
+        h->log(h, PRISM_LOG_ERROR, "model: unsupported GGUF key, value or RoPE dimension (expected %d)", head);
+        return -1;
+    }
+    if (prism_gguf_get_i64(g, "llama.expert_count", &experts) < 0 || experts != 0) {
+        h->log(h, PRISM_LOG_ERROR, "model: GGUF experts are not supported by model.llama2c");
+        return -1;
+    }
+    long long sliding_window = 0;
+    if (prism_gguf_get_i64(g, "llama.attention.sliding_window", &sliding_window) < 0 || sliding_window != 0) {
+        h->log(h, PRISM_LOG_ERROR, "model: GGUF sliding-window attention is not supported");
+        return -1;
     }
 
-    m->norm_buf = malloc(((size_t)2 * nl + 1) * dim * 4);
-    if (!m->norm_buf) return -1;
-    float *att_n = m->norm_buf, *ffn_n = att_n + (size_t)nl * dim, *fin_n = ffn_n + (size_t)nl * dim;
-    char nm[64];
-    const float *p;
+    int elem_type, token_count = 0;
+    long long count;
+    if (prism_gguf_array(g, "tokenizer.ggml.tokens", &elem_type, &count, NULL) == 0) {
+        if (elem_type != 8 || count < 1 || count > INT_MAX) {
+            h->log(h, PRISM_LOG_ERROR, "model: invalid GGUF tokenizer vocabulary");
+            return -1;
+        }
+        token_count = (int)count;
+    }
+    if (gguf_dim(m, "llama.vocab_size", token_count, &m->vocab)) return -1;
+    if (token_count && token_count != m->vocab) {
+        h->log(h, PRISM_LOG_ERROR, "model: GGUF vocabulary size %d differs from %d tokenizer tokens", m->vocab, token_count);
+        return -1;
+    }
+
+    long long min_tensors = 2 + 9LL * nl;
+    int tensor_count = prism_gguf_tensor_count(g);
+    if (tensor_count < min_tensors || tensor_count > min_tensors + 1) {
+        h->log(h, PRISM_LOG_ERROR, "model: GGUF has %d tensors; %d dense llama layers require %lld (tied) or %lld (untied)",
+               tensor_count, nl, min_tensors, min_tensors + 1);
+        return -1;
+    }
+    m->gguf_layers = calloc((size_t)nl, sizeof(*m->gguf_layers));
+    if (!m->gguf_layers) {
+        h->log(h, PRISM_LOG_ERROR, "model: out of memory allocating GGUF layers");
+        return -1;
+    }
+    if (gguf_norm(m, "output_norm.weight", &m->w.rms_final) ||
+        gguf_matrix(m, "token_embd.weight", dim, m->vocab, 0, &m->gguf_embedding))
+        return -1;
+    int output = gguf_matrix(m, "output.weight", dim, m->vocab, 1, &m->gguf_output);
+    if (output < 0) return -1;
+    if (output == 1 && tensor_count != min_tensors) {
+        h->log(h, PRISM_LOG_ERROR, "model: GGUF contains an unsupported extra tensor (only output.weight may be added)");
+        return -1;
+    }
+    m->w.tok_emb = m->gguf_embedding.data;
+    m->w.dt[PDT_TOK] = m->gguf_embedding.dtype;
+    m->w.wcls = output == 1 ? m->w.tok_emb : m->gguf_output.data;
+    m->w.dt[PDT_WCLS] = output == 1 ? m->w.dt[PDT_TOK] : m->gguf_output.dtype;
+
+    static const char *const names[LAYER_MATRICES] = {
+        "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+        "ffn_gate.weight", "ffn_down.weight", "ffn_up.weight"
+    };
+    const int cols[LAYER_MATRICES] = {dim, dim, dim, dim, dim, hidden, dim};
+    const int rows[LAYER_MATRICES] = {dim, kv_dim, kv_dim, dim, hidden, dim, hidden};
+    char name[64];
     for (int l = 0; l < nl; l++) {
-        int dtn;
-        snprintf(nm, sizeof nm, "blk.%d.attn_norm.weight", l);
-        if (gg(m, g, nm, &p, &dtn, dim, 0, 0)) return -1;
-        if (dtn != 0) { h->log(h, PRISM_LOG_ERROR, "model: norm '%s' must be f32", nm); return -1; }
-        memcpy(att_n + (size_t)l * dim, p, (size_t)dim * 4);
-        snprintf(nm, sizeof nm, "blk.%d.ffn_norm.weight", l);
-        if (gg(m, g, nm, &p, &dtn, dim, 0, 0)) return -1;
-        if (dtn != 0) { h->log(h, PRISM_LOG_ERROR, "model: norm '%s' must be f32", nm); return -1; }
-        memcpy(ffn_n + (size_t)l * dim, p, (size_t)dim * 4);
-    }
-    w.rms_att = att_n;
-    w.rms_ffn = ffn_n;
-
-    m->gguf = g;
-    if (g) {
-        if (prism_gguf_weights_precompute(g, &m->weights, nl) != 0) return -1;
-    }
-
-    int dtn;
-    if (gg(m, g, "output_norm.weight", &p, &dtn, dim, 0, 0)) return -1;
-    if (dtn != 0) { h->log(h, PRISM_LOG_ERROR, "model: output_norm.weight must be f32"); return -1; }
-    memcpy(fin_n, p, (size_t)dim * 4);
-    w.rms_final = fin_n;
-
-    {
-
-        const void *pp = NULL; int pty = -1; long long p0 = 0, p1 = 0;
-        int have = (prism_gguf_tensor(g, "output.weight", &pp, &pty, &p0, &p1) == 0);
-        if (have && (pty == PRISM_GGUF_T_BF16 || pty == PRISM_GGUF_T_Q6_K) &&
-            p0 == dim && p1 == vocab) {
-
-            size_t ncells = (size_t)dim * (size_t)vocab;
-            float *conv = malloc(ncells * 4);
-            if (!conv) return -1;
-            if (pty == PRISM_GGUF_T_BF16) {
-                const uint16_t *bs = pp;
-                for (size_t i = 0; i < ncells; i++) {
-                    uint32_t u = (uint32_t)bs[i] << 16;
-                    memcpy(&conv[i], &u, 4);
-                }
-            } else {
-                const uint8_t *bs = pp;
-                size_t rbytes = (size_t)(dim / 256) * 210;
-                for (long long j = 0; j < vocab; j++)
-                    dequant_row_q6_K(conv + (size_t)j * dim, bs + (size_t)j * rbytes, dim);
-            }
-            free(m->wcls_conv);
-            m->wcls_conv = conv;
-            w.wcls = conv;
-            w.dt[PDT_WCLS] = 0;
-            h->log(h, PRISM_LOG_INFO, "model: output.weight %s -> f32 (%zu MB)",
-                   pty == PRISM_GGUF_T_BF16 ? "BF16" : "Q6_K",
-                   ncells * 4 / (1024 * 1024));
-        } else if (have) {
-            int dt_c;
-            if (gg(m, g, "output.weight", &w.wcls, &dt_c, dim, vocab, 0)) return -1;
-            w.dt[PDT_WCLS] = (uint8_t)dt_c;
-        } else {
-            w.wcls = w.tok_emb;
-            w.dt[PDT_WCLS] = w.dt[PDT_TOK];
+        GgufLayer *layer = &m->gguf_layers[l];
+        snprintf(name, sizeof name, "blk.%d.attn_norm.weight", l);
+        if (gguf_norm(m, name, &layer->attn_norm)) return -1;
+        snprintf(name, sizeof name, "blk.%d.ffn_norm.weight", l);
+        if (gguf_norm(m, name, &layer->ffn_norm)) return -1;
+        for (int i = 0; i < LAYER_MATRICES; i++) {
+            snprintf(name, sizeof name, "blk.%d.%s", l, names[i]);
+            if (gguf_matrix(m, name, cols[i], rows[i], 0, &layer->matrix[i]) != 0) return -1;
         }
     }
-
-    m->dim = dim; m->hidden = hidden; m->n_layers = nl; m->n_heads = nh; m->n_kv = nkv;
-    m->seq_len = seq; m->head_size = head; m->kv_dim = kv_dim;
-    m->kv_mul = nh / nkv; m->vocab = vocab;
-    m->w = w;
-    h->log(h, PRISM_LOG_INFO, "model: %s: gguf llama arch dim=%d layers=%d heads=%d kv=%d vocab=%d",
-           path, dim, nl, nh, nkv, vocab);
+    h->log(h, PRISM_LOG_INFO, "model: %s: GGUF llama (RoPE base %.7g, RMS epsilon %.7g)",
+           path, m->rope_base, m->rms_epsilon);
     return model_finish(m);
 }
 
@@ -489,8 +575,14 @@ static int model_load_file(Model *m, const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) { m->host->log(m->host, PRISM_LOG_ERROR, "model: cannot open %s", path); return -1; }
     int32_t magic;
-    if (fread(&magic, 4, 1, f) != 1) { fclose(f); return -1; }
+    if (fread(&magic, 4, 1, f) != 1) {
+        m->host->log(m->host, PRISM_LOG_ERROR, "model: %s: truncated checkpoint header", path);
+        fclose(f);
+        return -1;
+    }
     fclose(f);
+    m->rope_base = 10000.0f;
+    m->rms_epsilon = 1e-5f;
     if (magic == (int32_t)PRISM_PACK_MAGIC) return load_pack(m, path);
     if (magic == (int32_t)PRISM_GGUF_MAGIC) return load_gguf(m, path);
     return load_llama2c(m, path);
@@ -507,8 +599,8 @@ static void model_reset(void *st) {
 }
 
 static void mv(Model *m, float *out, const float *w, int dt, const float *x, int n, int d) {
-    if (dt == 1) m->kern->dotv_q8_0(out, w, x, n, d);
-    else if (dt == 2) m->kern->dotv_q4_0(out, w, x, n, d);
+    if (dt == DT_Q8) m->kern->dotv_q8_0(out, w, x, n, d);
+    else if (dt == DT_Q4) m->kern->dotv_q4_0(out, w, x, n, d);
     else m->kern->dotv_f32(out, w, x, n, d);
 }
 
@@ -523,12 +615,11 @@ static const float *layer_off(const float *base, int dt, long long n, long long 
 static void stage_embedding(Model *m, int token, float *x) {
     int dim = m->dim;
     int dt = m->w.dt[PDT_TOK];
-    if (dt) {
-        size_t rb = dt == 1 ? prism_q8_row_bytes(dim)
-                  : dt == 2 ? (size_t)(dim / 32) * 18
-                  : dt == 3 ? (size_t)dim * 2
-                  : (size_t)dim * 4;
-        model_dequant_row(x, (const char *)m->w.tok_emb + (size_t)token * rb, dt, dim);
+    if (dt == DT_Q8) {
+        dequant_row_q8(x, (const uint8_t *)m->w.tok_emb + (size_t)token * prism_q8_row_bytes(dim), dim);
+    } else if (dt == DT_Q4) {
+        size_t row_bytes = (size_t)(dim / 32) * 18;
+        dequant_row_q4(x, (const uint8_t *)m->w.tok_emb + (size_t)token * row_bytes, dim);
     } else {
         m->kern->copy(x, m->w.tok_emb + (size_t)token * dim, dim);
     }
@@ -538,21 +629,21 @@ static void stage_layer_view(Model *m, int l, Weights *lw) {
     int dim = m->dim, hidden = m->hidden, kv_dim = m->kv_dim;
     *lw = m->w;
     if (m->gguf) {
-        lw->wq = prism_gguf_weight_get(&m->weights, l, 0);
-        lw->wk = prism_gguf_weight_get(&m->weights, l, 1);
-        lw->wv = prism_gguf_weight_get(&m->weights, l, 2);
-        lw->wo = prism_gguf_weight_get(&m->weights, l, 3);
-        lw->w1 = prism_gguf_weight_get(&m->weights, l, 4);
-        lw->w2 = prism_gguf_weight_get(&m->weights, l, 5);
-        lw->w3 = prism_gguf_weight_get(&m->weights, l, 6);
-        lw->dt[PDT_WQ] = prism_gguf_dtype_get(&m->weights, l, 0);
-        lw->dt[PDT_WK] = prism_gguf_dtype_get(&m->weights, l, 1);
-        lw->dt[PDT_WV] = prism_gguf_dtype_get(&m->weights, l, 2);
-        lw->dt[PDT_WO] = prism_gguf_dtype_get(&m->weights, l, 3);
-        lw->dt[PDT_W1] = prism_gguf_dtype_get(&m->weights, l, 4);
-        lw->dt[PDT_W2] = prism_gguf_dtype_get(&m->weights, l, 5);
-        lw->dt[PDT_W3] = prism_gguf_dtype_get(&m->weights, l, 6);
+        const GgufLayer *layer = &m->gguf_layers[l];
+        const Matrix *mat = layer->matrix;
+        lw->layer_att_norm = layer->attn_norm;
+        lw->layer_ffn_norm = layer->ffn_norm;
+        lw->wq = mat[0].data;
+        lw->wk = mat[PDT_WK - PDT_WQ].data;
+        lw->wv = mat[PDT_WV - PDT_WQ].data;
+        lw->wo = mat[PDT_WO - PDT_WQ].data;
+        lw->w1 = mat[PDT_W1 - PDT_WQ].data;
+        lw->w2 = mat[PDT_W2 - PDT_WQ].data;
+        lw->w3 = mat[PDT_W3 - PDT_WQ].data;
+        for (int i = 0; i < LAYER_MATRICES; i++) lw->dt[PDT_WQ + i] = mat[i].dtype;
     } else {
+        lw->layer_att_norm = m->w.rms_att + (size_t)l * dim;
+        lw->layer_ffn_norm = m->w.rms_ffn + (size_t)l * dim;
         lw->wq = layer_off(m->w.wq, m->w.dt[PDT_WQ], dim, dim, l);
         lw->wk = layer_off(m->w.wk, m->w.dt[PDT_WK], dim, kv_dim, l);
         lw->wv = layer_off(m->w.wv, m->w.dt[PDT_WV], dim, kv_dim, l);
@@ -628,40 +719,9 @@ static void stage_attention(Model *m, int l, int pos, const float *qv, float *ou
     attn_finish(m, l, m->att, offset, out);
 }
 
-static int stage_logits(Model *m) {
-    prism_kernels *k = m->kern;
-    int dim = m->dim;
-    Weights *w = &m->w;
-    float *x = m->x;
-    if (m->meta.shared_classifier) {
-
-        float *out = m->logits;
-        int dt = w->dt[PDT_WCLS];
-
-        float *tmp = malloc((size_t)dim * sizeof(float));
-        if (!tmp) return -1;
-
-        for (int i = 0; i < m->vocab; i++) {
-            if (dt == 1) {
-
-                model_dequant_row(tmp, (const char *)w->wcls + (size_t)i * prism_q8_row_bytes(dim), 1, dim);
-                out[i] = k->dot_f32(x, tmp, dim);
-            } else if (dt == 2) {
-
-                model_dequant_row(tmp, (const char *)w->wcls + (size_t)i * (size_t)(dim/32)*18, 2, dim);
-                out[i] = k->dot_f32(x, tmp, dim);
-            } else {
-
-                out[i] = k->dot_f32(x, w->wcls + (size_t)i * dim, dim);
-            }
-        }
-        free(tmp);
-
-    } else {
-        mv(m, m->logits, w->wcls, w->dt[PDT_WCLS], x, dim, m->vocab);
-
-    }
-    return 0;
+static void stage_logits(Model *m) {
+    const Weights *w = &m->w;
+    mv(m, m->logits, w->wcls, w->dt[PDT_WCLS], m->x, m->dim, m->vocab);
 }
 
 static const float *model_forward(void *st, int token, int pos) {
@@ -680,31 +740,30 @@ static const float *model_forward(void *st, int token, int pos) {
     stage_embedding(m, token, x);
 
     for (int l = 0; l < m->n_layers; l++) {
-        k->rmsnorm(xb, x, m->w.rms_att + (size_t)l * dim, dim, 1e-5f);
         Weights lw;
         stage_layer_view(m, l, &lw);
         Weights *w = &lw;
+        k->rmsnorm(xb, x, w->layer_att_norm, dim, m->rms_epsilon);
         mv(m, m->q, w->wq, w->dt[PDT_WQ], xb, dim, dim);
         mv(m, m->k, w->wk, w->dt[PDT_WK], xb, dim, kv_dim);
         mv(m, m->v, w->wv, w->dt[PDT_WV], xb, dim, kv_dim);
-        k->rope(m->q, m->n_heads, head, pos, 10000.0f);
-        k->rope(m->k, m->n_kv, head, pos, 10000.0f);
+        k->rope(m->q, m->n_heads, head, pos, m->rope_base);
+        k->rope(m->k, m->n_kv, head, pos, m->rope_base);
 
         stage_kv_store(m, l, pos, m->k, m->v);
         stage_attention(m, l, pos, m->q, xb);
         mv(m, xb2, w->wo, w->dt[PDT_WO], xb, dim, dim);
         k->add(x, xb2, dim);
 
-        k->rmsnorm(xb, x, w->rms_ffn + (size_t)l * dim, dim, 1e-5f);
+        k->rmsnorm(xb, x, w->layer_ffn_norm, dim, m->rms_epsilon);
         mv(m, hb, w->w1, w->dt[PDT_W1], xb, dim, hidden);
         mv(m, hb2, w->w3, w->dt[PDT_W3], xb, dim, hidden);
         k->silu_mul(hb, hb, hb2, hidden);
         mv(m, xb, w->w2, w->dt[PDT_W2], hb, hidden, dim);
         k->add(x, xb, dim);
     }
-    k->rmsnorm(x, x, m->w.rms_final, dim, 1e-5f);
-
-    if (stage_logits(m) != 0) return NULL;
+    k->rmsnorm(x, x, m->w.rms_final, dim, m->rms_epsilon);
+    stage_logits(m);
     if (pos + 1 > m->kv_filled) m->kv_filled = pos + 1;
     return m->logits;
 }
@@ -769,7 +828,7 @@ static int model_forward_batch(void *st, const int *tokens, const int *positions
         stage_layer_view(m, l, &lw);
         for (int t = 0; t < n; t++)
             k->rmsnorm(m->bxn + (size_t)t * dim, m->bx + (size_t)t * dim,
-                       lw.rms_att + (size_t)l * dim, dim, 1e-5f);
+                       lw.layer_att_norm, dim, m->rms_epsilon);
         matvec_batch_blocked(k, lw.dt[PDT_WQ], lw.wq, m->bxn, m->bq, dim, dim, n, 0);
         matvec_batch_blocked(k, lw.dt[PDT_WK], lw.wk, m->bxn, m->bkk, dim, kv_dim, n, 0);
         matvec_batch_blocked(k, lw.dt[PDT_WV], lw.wv, m->bxn, m->bvv, dim, kv_dim, n, 0);
@@ -777,8 +836,8 @@ static int model_forward_batch(void *st, const int *tokens, const int *positions
         int upto[PREFILL_BATCH_MAX];
         for (int t = 0; t < n; t++) {
             int pos = positions[t];
-            k->rope(m->bq + (size_t)t * dim, m->n_heads, head, pos, 10000.0f);
-            k->rope(m->bkk + (size_t)t * kv_dim, m->n_kv, head, pos, 10000.0f);
+            k->rope(m->bq + (size_t)t * dim, m->n_heads, head, pos, m->rope_base);
+            k->rope(m->bkk + (size_t)t * kv_dim, m->n_kv, head, pos, m->rope_base);
             stage_kv_store(m, l, pos, m->bkk + (size_t)t * kv_dim, m->bvv + (size_t)t * kv_dim);
             upto[t] = pos + 1;
         }
@@ -802,7 +861,7 @@ static int model_forward_batch(void *st, const int *tokens, const int *positions
 
         for (int t = 0; t < n; t++)
             k->rmsnorm(m->bxn + (size_t)t * dim, m->bx + (size_t)t * dim,
-                       lw.rms_ffn + (size_t)l * dim, dim, 1e-5f);
+                       lw.layer_ffn_norm, dim, m->rms_epsilon);
         matvec_batch_blocked(k, lw.dt[PDT_W1], lw.w1, m->bxn, m->bh1, dim, hidden, n, 0);
         matvec_batch_blocked(k, lw.dt[PDT_W3], lw.w3, m->bxn, m->bh3, dim, hidden, n, 0);
         for (int t = 0; t < n; t++)
@@ -812,8 +871,8 @@ static int model_forward_batch(void *st, const int *tokens, const int *positions
         for (int t = 0; t < n; t++) k->add(m->bx + (size_t)t * dim, m->bo + (size_t)t * dim, dim);
     }
 
-    k->rmsnorm(m->x, m->bx + (size_t)(n - 1) * dim, m->w.rms_final, dim, 1e-5f);
-    if (stage_logits(m) != 0) return -1;
+    k->rmsnorm(m->x, m->bx + (size_t)(n - 1) * dim, m->w.rms_final, dim, m->rms_epsilon);
+    stage_logits(m);
     if (positions[n - 1] + 1 > m->kv_filled) m->kv_filled = positions[n - 1] + 1;
     memcpy(out_logits, m->logits, (size_t)m->vocab * 4);
     return 0;
@@ -915,34 +974,32 @@ static int mod_init(prism_plugin *self, prism_host *host) {
 static int mod_start(prism_plugin *self) {
     (void)self;
     prism_host *h = M.host;
+    if (!prism_is_active(h, "model.active", "model.llama2c", "model.llama2c")) return 0;
     prism_service *ks = h->require(h, h->cfg(h, "kernels.active", "kernel.ref"));
     if (!ks) return -1;
     M.kern = (prism_kernels *)ks->iface;
-    int active = prism_is_active(h, "model.active", "model.llama2c", "model.llama2c");
     const char *path = h->cfg(h, "model.path", NULL);
     if (!path) {
-        if (!active) return 0;
-        h->log(h, PRISM_LOG_ERROR, "model.llama2c: config 'model.path' is not set (point it at a llama2.c or prism-pack checkpoint)");
+        h->log(h, PRISM_LOG_ERROR, "model.llama2c: set model.path to a llama2.c, prism-pack or llama GGUF checkpoint");
         return -1;
     }
 
-    {
-        uint32_t mg = 0;
-        FILE *mf = fopen(path, "rb");
-        if (mf) { if (fread(&mg, 4, 1, mf) != 1) mg = 0; fclose(mf); }
-        if ((mg == 0x4E59534Du  || mg == 0x314D4C41u ) && !active) {
-            h->log(h, PRISM_LOG_INFO, "model.llama2c: %s is a %s container — declining (model.active=%s)",
-                   path, mg == 0x4E59534Du ? "model.moesyn" : "model.mla",
-                   h->cfg(h, "model.active", "model.llama2c"));
-            return 0;
-        }
-    }
     if (model_load_file(&M, path) != 0) {
-        if (active) return -1;
-        h->log(h, PRISM_LOG_INFO,
-               "model.llama2c: %s is not a llama2c/prism-pack/llama-GGUF checkpoint — declining (model.active=%s)",
-               path, h->cfg(h, "model.active", "model.llama2c"));
-        return 0;
+        model_unload(&M);
+        return -1;
+    }
+    if (M.gguf && prism_is_active(h, "tokenizer.active", "tok.gguf", "tok.byte")) {
+        prism_service *ts = h->require(h, "tok.gguf");
+        const prism_tok_iface *tok = ts ? ts->iface : NULL;
+        if (!tok || !tok->decode(ts->state, M.vocab - 1, NULL) || tok->decode(ts->state, M.vocab, NULL)) {
+            h->log(h, PRISM_LOG_ERROR, "model: tok.gguf vocabulary does not match GGUF model vocabulary (%d)", M.vocab);
+            model_unload(&M);
+            return -1;
+        }
+    } else if (M.gguf && prism_gguf_str(M.gguf, "tokenizer.ggml.model", NULL) &&
+               (prism_is_active(h, "tokenizer.active", "tok.byte", "tok.byte") ||
+                prism_is_active(h, "tokenizer.active", "tok.bpe", "tok.byte"))) {
+        h->log(h, PRISM_LOG_WARN, "model: GGUF has an embedded tokenizer; select --tokenizer.active tok.gguf for text generation");
     }
     if (M.kv_q8) {
         h->log(h, PRISM_LOG_INFO,

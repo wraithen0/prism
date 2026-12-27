@@ -1,0 +1,41 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      TAG: ${{ github.ref_name }}
+      OMP_NUM_THREADS: '2'
+      PRISM_TEST_MODELS: ${{ github.workspace }}/models
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check release version and download fixtures
+        run: |
+          test "$TAG" = "v$(make -s version)"
+          sh tools/fetch_models.sh all "$PRISM_TEST_MODELS"
+      - name: Rebuild and run all suites
+        run: make -j2 dist
+      - name: Verify the actual release package
+        run: |
+          cd dist
+          name="prism-$TAG-linux-x86_64"
+          sha256sum -c "$name.tar.gz.sha256"
+          tar -xzf "$name.tar.gz"
+          cd "$name"
+          python3 tools/check_models.py "$PRISM_TEST_MODELS"
+      - name: Publish archive and digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 \
+            --verify-tag --title "Prism $TAG" --notes-file RELEASE.md

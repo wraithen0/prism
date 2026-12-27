@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static void wstr(FILE *f, const char *s) {
     uint64_t n = strlen(s);
@@ -15,6 +16,12 @@ static void wmeta_u32(FILE *f, const char *key, uint32_t v) {
     uint32_t t = 4;
     fwrite(&t, 4, 1, f);
     fwrite(&v, 4, 1, f);
+}
+static void wmeta_bool(FILE *f, const char *key, uint8_t v) {
+    wstr(f, key);
+    uint32_t t = 7;
+    fwrite(&t, sizeof(t), 1, f);
+    fwrite(&v, sizeof(v), 1, f);
 }
 static void wmeta_str(FILE *f, const char *key, const char *val) {
     wstr(f, key);
@@ -123,6 +130,115 @@ static int write_gguf(const char *path) {
     return 0;
 }
 
+static void write_gpt2(const char *path, const char *pre) {
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    uint32_t header[] = {PRISM_GGUF_MAGIC, 3};
+    uint64_t counts[] = {0, 9};
+    fwrite(header, sizeof(*header), 2, f);
+    fwrite(counts, sizeof(*counts), 2, f);
+    wmeta_str(f, "tokenizer.ggml.model", "gpt2");
+    wmeta_str(f, "tokenizer.ggml.pre", pre);
+    wmeta_u32(f, "tokenizer.ggml.bos_token_id", 0);
+    wmeta_u32(f, "tokenizer.ggml.eos_token_id", 1);
+    wmeta_bool(f, "tokenizer.ggml.add_space_prefix", 0);
+    wmeta_bool(f, "tokenizer.ggml.add_bos_token", 0);
+
+    char *tokens[] = {"<start>", "<end>", "A", "B", "1", "2", "12", "!", "\xc4\xa0",
+                      "\xc4\x8a", "\xc3\x83", "\xc2\xa9", "\xc3\x83\xc2\xa9", "AB",
+                      "\xc4\xa0" "A", "\xc4\xa0" "AB", "\xc4\xa0" "1",
+                      "\xc4\xa0" "12", "AB!", "\xc4\x8a\xc4\x8a"};
+    wmeta_strarr(f, "tokenizer.ggml.tokens", tokens, sizeof(tokens) / sizeof(*tokens));
+    char *merges[] = {"A B", "\xc4\xa0" " AB", "\xc4\xa0" " A", "1 2", "\xc4\xa0" " 12",
+                      "\xc4\xa0" " 1", "\xc3\x83 \xc2\xa9", "AB !", "\xc4\x8a \xc4\x8a"};
+    wmeta_strarr(f, "tokenizer.ggml.merges", merges, sizeof(merges) / sizeof(*merges));
+
+    wstr(f, "tokenizer.ggml.token_type");
+    uint32_t arr[] = {9, 5};
+    uint64_t count = sizeof(tokens) / sizeof(*tokens);
+    fwrite(arr, sizeof(*arr), 2, f);
+    fwrite(&count, sizeof(count), 1, f);
+    for (uint64_t i = 0; i < count; i++) {
+        uint32_t type = i < 2 ? 3 : 1;
+        fwrite(&type, sizeof(type), 1, f);
+    }
+    fclose(f);
+}
+
+static prism_runtime *boot_tokenizer(const char *path) {
+    char *argv[] = {"test_tokgguf_bpe", "--boot.plugins", "tok.gguf",
+                    "--tokenizer.active", "tok.gguf", "--tokenizer.gguf_path", (char *)path, NULL};
+    return prism_boot(7, argv);
+}
+
+static void check_byte_level(const char *path) {
+    for (int smollm = 0; smollm < 2; smollm++) {
+        write_gpt2(path, smollm ? "smollm" : "gpt2");
+        prism_runtime *rt = boot_tokenizer(path);
+        assert(rt);
+        prism_host *h = prism_runtime_host(rt);
+        prism_service *ts = h->require(h, "tok.gguf");
+        const prism_tok_iface *tok = ts->iface;
+        int ids[16];
+        const char *prompt = "AB! AB 12\n\n<end>\xc3\xa9";
+        static const int gpt2[] = {13, 7, 15, 17, 19, 1, 12};
+        static const int sml[] = {13, 7, 15, 8, 4, 5, 19, 1, 12};
+        const int *expected = smollm ? sml : gpt2;
+        int n = smollm ? (int)(sizeof(sml) / sizeof(*sml)) : (int)(sizeof(gpt2) / sizeof(*gpt2));
+        assert(tok->bos(ts->state) == -1 && tok->eos(ts->state) == 1);
+        assert(tok->encode(ts->state, prompt, ids, 2) == -1);
+        assert(tok->encode(ts->state, prompt, ids, 16) == n);
+        assert(memcmp(ids, expected, (size_t)n * sizeof(*ids)) == 0);
+        assert(tok->encode(ts->state, prompt, ids, n - 1) == -1); /* Cached overflow too. */
+        assert(tok->encode(ts->state, "\xc3", ids, 16) == 1 && ids[0] == 10);
+        assert(tok->encode(ts->state, "M", ids, 16) == -1);
+        char decoded[64];
+        int bytes = 0;
+        for (int i = 0; i < n; i++) {
+            int len;
+            const char *piece = tok->decode(ts->state, expected[i], &len);
+            assert(len >= 0 && len < (int)sizeof(decoded) - bytes);
+            memcpy(decoded + bytes, piece, (size_t)len);
+            bytes += len;
+        }
+        assert((size_t)bytes == strlen(prompt) && memcmp(decoded, prompt, (size_t)bytes) == 0);
+        prism_shutdown(rt);
+    }
+    write_gpt2(path, "unsupported");
+    assert(!boot_tokenizer(path));
+}
+
+static void check_sentencepiece_scores(const char *path) {
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    uint32_t header[] = {PRISM_GGUF_MAGIC, 3};
+    uint64_t counts[] = {0, 3};
+    fwrite(header, sizeof(*header), 2, f);
+    fwrite(counts, sizeof(*counts), 2, f);
+    wmeta_str(f, "tokenizer.ggml.model", "llama");
+    char *tokens[] = {"<unk>", "<s>", "</s>", "\xe2\x96\x81", "a", "b", "c", "ab", "bc",
+                      "\xe2\x96\x81\x61", "<0xCE>", "<0xB1>"};
+    uint64_t count = sizeof(tokens) / sizeof(*tokens);
+    wmeta_strarr(f, "tokenizer.ggml.tokens", tokens, (int)count);
+    wstr(f, "tokenizer.ggml.scores");
+    uint32_t score_arr[] = {9, 6};
+    float scores[] = {0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0};
+    fwrite(score_arr, sizeof(*score_arr), 2, f);
+    fwrite(&count, sizeof(count), 1, f);
+    fwrite(scores, sizeof(*scores), count, f);
+    fclose(f);
+
+    prism_runtime *rt = boot_tokenizer(path);
+    assert(rt);
+    prism_host *h = prism_runtime_host(rt);
+    prism_service *ts = h->require(h, "tok.gguf");
+    const prism_tok_iface *tok = ts->iface;
+    int ids[8], expected[] = {9, 8, 3, 10, 11};
+    assert(tok->encode(ts->state, "abc \xce\xb1", ids, 8) == 5);
+    assert(memcmp(ids, expected, sizeof(expected)) == 0);
+    prism_shutdown(rt);
+}
+
 static uint32_t rs = 99;
 static float frand(void) {
     rs = rs * 1664525u + 1013904223u;
@@ -163,7 +279,10 @@ int main(void) {
     add_tensor("output_norm.weight", DIM, 0, norms + 2 * DIM, (size_t)DIM * 4);
     add_tensor("output.weight", DIM, V, emb, (size_t)V * DIM * 4);
 
-    const char *path = "/tmp/prism-tok.gguf";
+    char path[] = "/tmp/prism-tok-gguf.XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    close(fd);
     assert(write_gguf(path) == 0);
 
     {
@@ -237,6 +356,13 @@ int main(void) {
     assert(r == 6);
 
     prism_shutdown(rt);
-    printf("test_tokgguf OK (merge-rank BPE, byte fallback, decode, e2e generation from one GGUF)\n");
+    check_byte_level(path);
+    check_sentencepiece_scores(path);
+    assert(remove(path) == 0);
+    for (int i = 0; i < V; i++) free(g_tok[i]);
+    for (int i = 0; i < 5; i++) free(g_merges[i]);
+    free(emb); free(wq); free(wk); free(wv); free(wo);
+    free(w1); free(w2); free(w3); free(norms);
+    printf("test_tokgguf OK (legacy BPE, GPT-2/SmolLM byte-level BPE, Llama SentencePiece scores)\n");
     return 0;
 }

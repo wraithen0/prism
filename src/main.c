@@ -5,23 +5,23 @@
 
 int main(int argc, char **argv) {
     unsigned flags = 0;
-    int pipeline_mode = 0;
+    const char *pipeline = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--list") == 0) flags = PRISM_BOOT_NO_START;
-        if (strcmp(argv[i], "--pipeline") == 0 && i + 1 < argc) pipeline_mode = 1;
+        if (strcmp(argv[i], "--pipeline") == 0 && i + 1 < argc) pipeline = argv[i + 1];
     }
 
-    prism_config *pc = NULL;
-    if (pipeline_mode) {
-        const char *pfile = NULL;
-        for (int i = 1; i < argc - 1; i++)
-            if (strcmp(argv[i], "--pipeline") == 0) pfile = argv[i + 1];
-        pc = prism_config_new();
-        prism_config_load_file(pc, pfile);
-        if (prism_pipeline_prepare(NULL, pc) != 0) return 1;
+    prism_config pc = {0};
+    if (pipeline) {
+        prism_config_load_file(&pc, pipeline);
+        if (prism_pipeline_prepare(NULL, &pc) != 0) {
+            prism_cfg_free(&pc);
+            return 1;
+        }
     }
 
-    prism_runtime *rt = prism_boot_with_config(argc, argv, flags, pc);
+    prism_runtime *rt = prism_boot_with_config(argc, argv, flags, pipeline ? &pc : NULL);
+    prism_cfg_free(&pc);
     if (!rt) return 1;
 
     if (flags & PRISM_BOOT_NO_START) {
@@ -32,7 +32,7 @@ int main(int argc, char **argv) {
 
     prism_host *h = prism_runtime_host(rt);
     int rc;
-    if (pipeline_mode && h->cfg_int(h, "run.bench", 0)) {
+    if (pipeline && h->cfg_int(h, "run.bench", 0)) {
         rc = prism_pipeline_run(h);
     } else {
         prism_service *io = h->require(h, h->cfg(h, "io.active", "io.cli"));

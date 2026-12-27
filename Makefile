@@ -13,7 +13,11 @@ HELP_OBJS := $(BUILD)/llama2c_layout.o $(BUILD)/expert_cache.o $(BUILD)/gguf.o $
 PLUGINS  := kernel_ref kernel_avx2 model_llama2c model_moesyn model_mla model_moe_gguf tok_byte tok_bpe tok_gguf sampler_basic loop_generate bench_generate io_cli io_http cache_response loop_batch
 TESTS    := test_core test_kernels test_avx2 test_quant test_mxfp4 test_moe test_mla test_gguf test_tokgguf test_bench test_kv test_pipeline test_http test_chat_template test_e2e test_json test_kv_cache test_kvpool test_mem_pool test_batch test_prefill
 
-.PHONY: all plugins tests test demo demo-q8 release clean
+VERSION := 0.1.0
+ARCHIVE := prism-v$(VERSION)-linux-x86_64
+RUNTIME := $(BUILD)/prism $(BUILD)/pack_model $(foreach p,$(PLUGINS),$(PLUGDIR)/libprism_$(p).so)
+
+.PHONY: all plugins tests test demo demo-q8 version release dist clean
 all: $(BUILD)/prism $(BUILD)/pack_model $(BUILD)/parity_probe $(OPT_OBJS) plugins tests
 
 $(BUILD)/%.o: src/core/%.c include/prism/prism.h
@@ -35,13 +39,16 @@ $(BUILD)/main.o: src/main.c include/prism/prism.h
 $(BUILD)/prism: $(BUILD)/main.o $(CORE_OBJS)
 	$(CC) $(CFLAGS) $(filter %.o,$^) -o $@ $(LDLIBS)
 
-$(BUILD)/pack_model: tools/pack_model.c $(CORE_OBJS) include/prism/prism.h
+$(BUILD)/pack_model $(BUILD)/parity_probe $(BUILD)/bench_kernels: $(BUILD)/%: tools/%.c $(CORE_OBJS) include/prism/prism.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(filter %.c %.o,$^) -o $@ $(LDLIBS)
 
-$(BUILD)/parity_probe: tools/parity_probe.c $(CORE_OBJS) include/prism/prism.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(filter %.c %.o,$^) -o $@ $(LDLIBS)
+# Optional, outside the default build: see the matched decode benchmark in README.
+LLAMA_BUILD ?= $(LLAMA_DIR)/build
+$(BUILD)/compare: tools/compare.c $(CORE_OBJS) include/prism/prism.h
+	$(CC) $(CFLAGS) -I$(LLAMA_DIR)/include -I$(LLAMA_DIR)/ggml/include \
+	    $(filter %.c %.o,$^) -L$(LLAMA_BUILD)/bin -Wl,-rpath,$(abspath $(LLAMA_BUILD)/bin) \
+	    -o $@ -lllama $(LDLIBS)
 
 kernel_avx2_FLAGS := -mavx2 -mfma
 attention_opt_FLAGS := -mavx2 -mfma
@@ -102,9 +109,21 @@ demo-q8: $(BUILD)/pack_model plugins
 clean:
 	rm -rf $(BUILD)
 
+version:
+	@echo $(VERSION)
+
 release:
 	$(MAKE) clean
-	$(MAKE) CFLAGS="-std=gnu99 -O3 -Wall -Wextra -Iinclude -fopenmp" all
-	@find $(BUILD) -type f \( -name prism -o -name pack_model -o -name parity_probe \
-	    -o -name '*.so' -o -name 'test_*' \) -exec strip {} + 2>/dev/null || true
+	$(MAKE) CFLAGS="-std=gnu99 -O3 -fno-math-errno -Wall -Wextra -Iinclude -fopenmp" all
+	strip $(RUNTIME) $(BUILD)/parity_probe $(addprefix $(BUILD)/,$(TESTS))
 	@echo "release build ready in $(BUILD)/ (optimized, stripped)"
+
+dist: release
+	$(MAKE) test
+	mkdir -p dist
+	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
+	    --transform='s,^,$(ARCHIVE)/,' -czf dist/$(ARCHIVE).tar.gz \
+	    LICENSE README.md RELEASE.md benchmarks/README.md benchmarks/generation.csv \
+	    benchmarks/decode.csv benchmarks/kernels.csv tools/fetch_models.sh \
+	    tools/benchmark.py tools/check_models.py $(RUNTIME)
+	cd dist && sha256sum $(ARCHIVE).tar.gz > $(ARCHIVE).tar.gz.sha256

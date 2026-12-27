@@ -166,20 +166,6 @@ void attention_fused(const float *q, const float *k, const float *v, float *out,
     }
 }
 
-void kv_cache_update(float *kcache, float *vcache, const float *k, const float *v,
-                     int layer, int pos, int seq_len, int kv_dim, int kv_q8) {
-    if (kv_q8) {
-        size_t rb = prism_q8_row_bytes(kv_dim);
-        quantize_row_q8_0((char *)kcache + ((size_t)layer * seq_len + pos) * rb, k, kv_dim);
-        quantize_row_q8_0((char *)vcache + ((size_t)layer * seq_len + pos) * rb, v, kv_dim);
-    } else {
-        float *kc = kcache + ((size_t)layer * seq_len + pos) * kv_dim;
-        float *vc = vcache + ((size_t)layer * seq_len + pos) * kv_dim;
-        memcpy(kc, k, (size_t)kv_dim * sizeof(float));
-        memcpy(vc, v, (size_t)kv_dim * sizeof(float));
-    }
-}
-
 static void dequant_q8_0_row(float *dst, const uint8_t *src, int n) {
     for (int i = 0; i < n; i += 32) {
         float scale = prism_f16_to_f32(src[0] | (src[1] << 8));
@@ -195,7 +181,7 @@ void kv_cache_dequant(const char *cache, float *out, int pos, int kv_dim) {
     dequant_q8_0_row(out, (const uint8_t *)cache + (size_t)pos * prism_q8_row_bytes(kv_dim), kv_dim);
 }
 
-void quantize_row_q8_0(char *dst, const float *src, int n) {
+static void quantize_row_q8_0(char *dst, const float *src, int n) {
     for (int i = 0; i < n; i += 32) {
 
         float max_abs = 0.0f;
@@ -216,6 +202,20 @@ void quantize_row_q8_0(char *dst, const float *src, int n) {
             q[j] = (int8_t)roundf(src[i + j] / scale);
         }
         dst += 34;
+    }
+}
+
+void kv_cache_update(float *kcache, float *vcache, const float *k, const float *v,
+                     int layer, int pos, int seq_len, int kv_dim, int kv_q8) {
+    if (kv_q8) {
+        size_t rb = prism_q8_row_bytes(kv_dim);
+        quantize_row_q8_0((char *)kcache + ((size_t)layer * seq_len + pos) * rb, k, kv_dim);
+        quantize_row_q8_0((char *)vcache + ((size_t)layer * seq_len + pos) * rb, v, kv_dim);
+    } else {
+        float *kc = kcache + ((size_t)layer * seq_len + pos) * kv_dim;
+        float *vc = vcache + ((size_t)layer * seq_len + pos) * kv_dim;
+        memcpy(kc, k, (size_t)kv_dim * sizeof(float));
+        memcpy(vc, v, (size_t)kv_dim * sizeof(float));
     }
 }
 

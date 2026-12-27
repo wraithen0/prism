@@ -21,6 +21,13 @@ int main(void) {
     assert(svc);
     const prism_kernels *k = svc->iface;
 
+    /* Binary16 subnormals are integer multiples of 2^-24 in GGUF block scales. */
+    for (uint16_t i = 1; i < 0x400; ++i) {
+        assert(prism_f16_to_f32(i) == i * 0x1p-24f);
+        assert(prism_f16_to_f32(i | 0x8000u) == -i * 0x1p-24f);
+    }
+    assert(signbit(prism_f16_to_f32(0x8000)));
+
     float a[4] = { 1, 2, 3, 4 }, b[4] = { 5, 6, 7, 8 };
     assert(fabsf(k->dot_f32(a, b, 4) - 70.f) < 1e-5f);
 

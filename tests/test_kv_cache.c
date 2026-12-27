@@ -1,6 +1,7 @@
 #include "prism/prism.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,13 +103,6 @@ static int run_generate(prism_runtime *rt, const char *prompt, int max_new, int 
     assert(g_cap_n == n);
     if (out_ids) memcpy(out_ids, g_cap, (size_t)n * sizeof(int));
     return n;
-}
-
-static int file_exists(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    fclose(f);
-    return 1;
 }
 
 static void unit_prefix(kv_cache_t *c, int n_layers, int kv_dim) {
@@ -266,15 +260,16 @@ static void integration_synthetic(const char *model) {
 }
 
 static void golden_stories110M(void) {
-    const char *model = "/tmp/opencode/models/stories110M.bin";
-    const char *tok1 = "/tmp/opencode/prefill_data/tokenizer.bin";
-    const char *tok2 = "/tmp/opencode/models/tokenizer.bin";
-    const char *tokpath = file_exists(tok1) ? tok1 : tok2;
-
+    const char *dir = getenv("PRISM_TEST_MODELS");
+    if (!dir) {
+        printf("  golden stories110M: SKIP (set PRISM_TEST_MODELS to enable)\n");
+        return;
+    }
     TEST("golden stories110M shared-prefix parity + hit");
-    if (!file_exists(model) || !file_exists(tokpath)) {
-        printf("SKIP (need %s + tokenizer.bin) ", model);
-        PASS();
+    char model[PATH_MAX], tokpath[PATH_MAX];
+    if (snprintf(model, sizeof model, "%s/stories110M.bin", dir) >= (int)sizeof model ||
+        snprintf(tokpath, sizeof tokpath, "%s/tokenizer.bin", dir) >= (int)sizeof tokpath) {
+        FAIL("PRISM_TEST_MODELS path too long");
         return;
     }
 

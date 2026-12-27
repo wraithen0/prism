@@ -28,9 +28,9 @@ static int cli_run(void *st, const char *prompt) {
     int max_new = (int)h->cfg_int(h, "generate.max_new", 256);
 
     if (prompt) {
-        c->li->generate(c->lst, prompt, max_new);
+        int rc = c->li->generate(c->lst, prompt, max_new);
         if (c->newline_needed) putchar('\n');
-        return 0;
+        return rc < 0 ? 1 : 0;
     }
     fprintf(stderr, "prism interactive — empty line to continue, 'quit' to exit\n");
     char *line = NULL;

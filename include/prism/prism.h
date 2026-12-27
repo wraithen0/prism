@@ -77,6 +77,7 @@ typedef struct prism_plugin {
     const char *requires;
     int       (*init)(struct prism_plugin *self, prism_host *host);
     int       (*start)(struct prism_plugin *self);
+    /* Called once per successful init, even if start was skipped or failed. */
     void      (*stop)(struct prism_plugin *self);
     void       *state;
 } prism_plugin;
@@ -198,8 +199,6 @@ void kv_cache_update(float *kcache, float *vcache, const float *k, const float *
 
 void kv_cache_dequant(const char *cache, float *out, int pos, int kv_dim);
 
-void quantize_row_q8_0(char *dst, const float *src, int n);
-
 void dequant_row(float *dst, const void *src, int type, int n);
 
 void matmul_blocked(const float *A, const float *B, float *C, int M, int N, int K);
@@ -234,16 +233,32 @@ size_t prism_q8_row_bytes(long long n);
 int prism_pack_quantize_q8(prism_host *h, const char *in_path, const char *out_path);
 
 #define PRISM_GGUF_MAGIC 0x46554747u
-
 enum { PRISM_GGUF_T_F32 = 0, PRISM_GGUF_T_F16 = 1, PRISM_GGUF_T_Q4_0 = 2,
-       PRISM_GGUF_T_Q8_0 = 8, PRISM_GGUF_T_Q6_K = 14, PRISM_GGUF_T_BF16 = 34 };
+       PRISM_GGUF_T_Q4_1 = 3, PRISM_GGUF_T_Q8_0 = 8, PRISM_GGUF_T_Q6_K = 14,
+       PRISM_GGUF_T_BF16 = 30 };
 
 typedef struct prism_gguf prism_gguf;
 
 int prism_gguf_open(prism_host *h, const char *path, prism_gguf **out);
 int prism_gguf_v1(const prism_gguf *g);
+/* Typed scalar reads: 0 on success, 1 if absent, -1 for the wrong scalar type. */
+int prism_gguf_get_i64(prism_gguf *g, const char *key, long long *out);
+int prism_gguf_get_bool(prism_gguf *g, const char *key, int *out);
+int prism_gguf_get_f64(prism_gguf *g, const char *key, double *out);
+int prism_gguf_get_str(prism_gguf *g, const char *key, const char **out);
 long long prism_gguf_i64(prism_gguf *g, const char *key, long long def);
 const char *prism_gguf_str(prism_gguf *g, const char *key, const char *def);
+
+typedef struct {
+    const void *data;
+    int type, rank;
+    long long ne[4];
+    size_t bytes;
+} prism_gguf_tensor_info;
+
+/* 0 on success, 1 for an absent tensor, -1 for invalid storage, -2 for unknown dtype. */
+int prism_gguf_tensor_get(prism_gguf *g, const char *name, prism_gguf_tensor_info *out);
+int prism_gguf_tensor_count(const prism_gguf *g);
 
 int prism_gguf_tensor(prism_gguf *g, const char *name, const void **data,
                       int *type, long long *ne0, long long *ne1);
@@ -256,26 +271,6 @@ const char *prism_gguf_str_at(const void *payload, long long idx, int *len);
 
 double prism_gguf_num_at(const void *payload, int elem_type, long long idx);
 void prism_gguf_close(prism_gguf *g);
-
-typedef struct {
-    const float **pointers;
-    uint8_t *dtypes;
-    int n_layers;
-} prism_gguf_weights;
-
-int prism_gguf_weights_precompute(prism_gguf *g, prism_gguf_weights *w, int n_layers);
-
-static inline const float *prism_gguf_weight_get(const prism_gguf_weights *w, int layer, int wtype) {
-    if (!w || !w->pointers || layer < 0 || layer >= w->n_layers || wtype < 0 || wtype > 6) return NULL;
-    return w->pointers[layer * 7 + wtype];
-}
-
-static inline uint8_t prism_gguf_dtype_get(const prism_gguf_weights *w, int layer, int wtype) {
-    if (!w || !w->dtypes || layer < 0 || layer >= w->n_layers || wtype < 0 || wtype > 6) return 0;
-    return w->dtypes[layer * 7 + wtype];
-}
-
-void prism_gguf_weights_free(prism_gguf_weights *w);
 
 typedef struct prism_expert_stats {
     long long hits, misses, evictions, prefetches;

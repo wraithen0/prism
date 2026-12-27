@@ -124,7 +124,7 @@ static int bp_init(prism_plugin *self, prism_host *host) {
 static int bp_start(prism_plugin *self) {
     Bpe *b = self->state;
     prism_host *h = b->host;
-    int active = prism_is_active(h, "tokenizer.active", "tok.bpe", "tok.byte");
+    if (!prism_is_active(h, "tokenizer.active", "tok.bpe", "tok.byte")) return 0;
     const char *path = h->cfg(h, "tokenizer.path", "tokenizer.bin");
     b->vocab = (int)h->cfg_int(h, "tokenizer.vocab", 32000);
     b->bos = (int)strtol(h->cfg(h, "tokenizer.bos", "1"), NULL, 10);
@@ -132,11 +132,6 @@ static int bp_start(prism_plugin *self) {
 
     FILE *f = fopen(path, "rb");
     if (!f) {
-        if (!active) {
-            h->log(h, PRISM_LOG_INFO, "tok.bpe: %s not found — declining (tokenizer.active=%s)",
-                   path, h->cfg(h, "tokenizer.active", "tok.byte"));
-            return 0;
-        }
         h->log(h, PRISM_LOG_ERROR, "tok.bpe: cannot open %s (get one via llama2.c tokenizer.bin, "
                                    "see README)", path);
         return -1;
@@ -144,7 +139,6 @@ static int bp_start(prism_plugin *self) {
     struct stat st;
     if (fstat(fileno(f), &st) != 0 || st.st_size < 8) {
         fclose(f);
-        if (!active) return 0;
         h->log(h, PRISM_LOG_ERROR, "tok.bpe: %s: too small to be a tokenizer", path);
         return -1;
     }
@@ -162,7 +156,7 @@ static int bp_start(prism_plugin *self) {
     b->strs = malloc((size_t)b->vocab * sizeof *b->strs);
     b->lens = malloc((size_t)b->vocab * sizeof *b->lens);
     b->scores = malloc((size_t)b->vocab * sizeof *b->scores);
-    if (!b->strs || !b->lens) return -1;
+    if (!b->strs || !b->lens || !b->scores) return -1;
     for (int i = 0; i < b->vocab; i++) {
         if (off + 8 > fsize) {
             h->log(h, PRISM_LOG_ERROR, "tok.bpe: %s truncated at token %d", path, i);

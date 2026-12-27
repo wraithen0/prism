@@ -8,7 +8,8 @@ LLM inference engine in C99 where *everything is a plugin*: kernels, model
 architectures, tokenizers, samplers, the generation loop and the frontend.
 
 This repo ships the source plus a **prebuilt optimized Linux x86-64 (AVX2)
-runtime** under `build/`.
+runtime** under `build/`. It needs FMA, glibc 2.38 or newer and `libgomp`.
+On older distributions, [build from source](#build-from-source) first.
 
 ## Layout
 
@@ -19,36 +20,67 @@ runtime** under `build/`.
                            paged KV cache, kv pool, pipeline, chat templates
     src/plugins/           kernel / model / tokenizer / sampler / loop / io / cache
     tests/                 21 test suites
-    tools/                 pack_model, parity_probe, convert_legacy.py
+    tools/                 pack_model, parity_probe, model checks and benchmarks
     Makefile
 
 ## Run the shipped build
 
-Needs a model. Karpathy's TinyStories llama2.c checkpoint + tokenizer:
+From the repo root, fetch Karpathy's TinyStories weights and tokenizer with `sh`,
+`curl`, and GNU coreutils:
 
-    wget https://huggingface.co/karpathy/tinyllamas/resolve/main/stories15M.bin
-    wget https://huggingface.co/karpathy/tinyllamas/resolve/main/tokenizer.bin
+    sh tools/fetch_models.sh
     ./build/prism --kernels.active kernel.avx2 --model.path stories15M.bin \
         --tokenizer.active tok.bpe --sampler.temperature 0 --generate.max_new 100 \
         "Once upon a time"
 
-No `--boot.plugins` is needed: the default tree loads every candidate and the
-ones whose container format does not match step aside cleanly.
+The default downloads `stories15M.bin` and `tokenizer.bin` to the current
+directory. Pass `42`, `110`, or `all` for the larger checkpoints (for example,
+`sh tools/fetch_models.sh 42 models`); set `--model.path` and
+`--tokenizer.path` to the files in that directory when running Prism.
+The script pins the revisions and SHA-256 digests. Run it again to verify
+existing files; if one fails verification, move it aside and rerun.
 
-GGUF:
+The [TinyStories checkpoints](https://huggingface.co/karpathy/tinyllamas/tree/0bd21da7698eaf29a0d7de3992de8a46ef624add)
+are labeled MIT by the publisher. These three legacy llama2.c checkpoints use
+the 32,000-token Llama 2 vocabulary in
+[llama2.c's `tokenizer.bin`](https://github.com/karpathy/llama2.c/blob/350e04fe35433e6d2941dce5a1f53308f87058eb/tokenizer.bin).
+The llama2.c repository has an MIT license; Meta publishes its tokenizer under
+the [Llama 2 Community License](https://huggingface.co/meta-llama/Llama-2-7b).
 
-    ./build/prism --kernels.active kernel.avx2 --model.path model.gguf \
-        --tokenizer.active tok.gguf --sampler.temperature 0.8 "Once upon a time"
+Don't substitute the SentencePiece `tokenizer.model` or the separate
+`stories260K/tok512.bin` (512 tokens). An incompatible file can fail with
+`truncated at token` or `corrupt at token`, or produce gibberish if the
+vocabulary size matches but token IDs differ. Check the digest with the
+fetch script, not the filename or vocabulary size alone.
+
+## GGUF: SmolLM2-135M-Instruct
+
+    sh tools/fetch_models.sh smollm2 models
+    ./build/prism --kernels.active kernel.avx2 \
+        --model.path models/SmolLM2-135M-Instruct-Q4_0.gguf \
+        --tokenizer.active tok.gguf --sampler.temperature 0 --generate.max_new 8 \
+        "Once upon a time"
+
+This is raw completion. For instruction following, use the model's ChatML
+template, including its system message. `python3 tools/check_models.py models`
+downloads or verifies the three TinyStories checkpoints and the
+[pinned GGUF](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/tree/09816acd5d99df7be770d85ea30822623dab342c),
+then checks both the raw and chat prompts, all three execution modes below,
+and failure diagnostics. No model or tokenizer files are bundled.
 
 ## Build from source
 
-    make           # debug build: engine + all plugins + tests
+    make clean && make -j2 all  # rebuild engine, plugins and tests from source
     make test      # run the 21 suites
     make demo      # synthetic-model smoke run, no weights needed
     make release   # optimized -O3, stripped, into build/
+    make dist      # rebuild, run tests, write a Linux x86-64 tarball and SHA-256
 
 Requires gcc or clang, GNU make, OpenMP, and Linux (mmap/dlopen). `make release`
-additionally needs `strip` (binutils).
+additionally needs `strip` (binutils); `make dist` also uses GNU tar and
+`sha256sum`. The shipped binaries target Linux x86-64 with AVX2, FMA and
+the GNU OpenMP runtime. Extract the archive and run from its top directory
+so the engine can find `build/plugins`.
 
 ## Plugin tree
 
@@ -66,12 +98,26 @@ Composition is by configuration, not recompilation — `kernels.active`,
 
 ## Supported model formats
 
-- llama2.c checkpoints: legacy magic-less exports (stories15M/42M/110M, …) and v1
-- prism-pack q8_0 (produced by `tools/pack_model`)
-- GGUF: F32 / F16 / Q8_0 / Q4_0 / Q6_K, `llama` architecture (incl. GQA)
+| Model / input | Backend | Tested behavior |
+|---|---|---|
+| TinyStories 15M, 42M, 110M | Legacy llama2.c F32 + `tok.bpe` | Greedy completion; 15M repeated 10 times |
+| Same checkpoints packed by `build/pack_model` | Prism-pack Q8_0 | Reference and AVX2 generation |
+| Same checkpoints converted with llama.cpp | F32 and Q8_0 GGUF | Matched token replay, see [results](benchmarks/README.md) |
+| SmolLM2-135M-Instruct Q4_0 (91,893,088 bytes) | Dense `llama` GGUF, embedded GPT-2 BPE, GQA | Raw completion and ChatML `Billing.` on AVX2 default, AVX2 `--generate.prefill_batch 1 --cache.kv.enabled 0`, and `kernel.ref` |
+| Unsupported architecture, dtype, malformed dimensions or truncated tensors | `model.llama2c` | Diagnostic and nonzero exit before inference |
 
-Not supported: K-quants (Q4_K_M, Q5_K_M, …) and non-`llama` architectures
-(e.g. `qwen3`).
+The dense loader supports legacy and v1 llama2.c, Prism-pack Q8_0 and a
+single-file subset of `llama` GGUF. A quantization label is not a per-tensor
+contract. F32, Q8_0 and Q4_0 matrices run directly; F16, BF16, Q4_1 and Q6_K
+are expanded once to F32, which costs additional RAM. Norms must be F32.
+An absent `output.weight` ties the classifier to the token embeddings.
+The SmolLM2 file mixes Q4_0 with three Q4_1 down projections and tied Q8_0
+embeddings. These results apply to this specific file, not every Q4_0 model.
+
+Unsupported in the dense loader: other architectures (e.g. `qwen3`), Q4_K
+and Q5_K matrices, split files, expert layers, sliding-window attention,
+scaled or partial RoPE and extra model tensors. The experimental MoE plugin
+is separate and is not covered by this compatibility matrix.
 
 ## HTTP API (OpenAI-compatible)
 
@@ -116,7 +162,7 @@ Defaults live in `cfg_defaults` (`src/core/registry.c`); override via
     loop.active / io.active
     kernels.threads = 0              # 0 = all cores
     chat.template = plain            # plain | chatml | llama3
-    generate.max_new = 128           generate.prefill_batch = 8
+    generate.max_new = 256           generate.prefill_batch = 8
     model.kv_q8 = 0                  cache.kv.enabled = 1
     cache.kv.max_memory = 8589934592
     cache.response.enabled = 1       cache.response.max_memory / ttl_ms
@@ -124,6 +170,9 @@ Defaults live in `cfg_defaults` (`src/core/registry.c`); override via
     max_threads / keepalive_idle_ms / streaming / verbose
 
 ## Performance notes
+
+[Measurements and reproduction instructions](benchmarks/README.md) separate
+full generation calls from decode-only comparisons with llama.cpp.
 
 - Use `--kernels.active kernel.avx2`.
 - Small matvecs run single-threaded automatically; on a shared/busy machine
@@ -133,6 +182,9 @@ Defaults live in `cfg_defaults` (`src/core/registry.c`); override via
 ## Testing
 
     make test
+    sh tools/fetch_models.sh all models
+    PRISM_TEST_MODELS=models make test  # include 110M prefix-cache parity
+    python3 tools/check_models.py models  # also fetch and test SmolLM2
 
 21 suites: registry/config/events, kernel parity (ref vs AVX2), quantization /
 MXFP4, MoE and MLA reference backends, GGUF reader, tokenizers, benchmark

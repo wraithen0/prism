@@ -1,6 +1,12 @@
 # Build intermediates (the release runtime under build/ IS committed on purpose)
 *.o
 build/test_*
+build/compare
+build/bench_kernels
+build/pack_model
+build/parity_probe
+dist/
+models/
 build-asan/
 
 # Model weights / large binaries

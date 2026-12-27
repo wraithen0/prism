@@ -17,7 +17,7 @@
 
 typedef struct { char *name; prism_service svc; } svc_t;
 typedef struct { char *topic; prism_event_fn fn; void *ud; } listener_t;
-typedef struct { prism_plugin *desc; void *dl; int seq; int started; } plug_t;
+typedef struct { prism_plugin *desc; void *dl; } plug_t;
 
 struct prism_runtime {
     prism_config cfg;
@@ -27,7 +27,7 @@ struct prism_runtime {
     listener_t listeners[PRISM_MAX_LISTENERS];
     int n_listeners;
     plug_t plugins[PRISM_MAX_PLUGINS];
-    int n_plugins;
+    int n_plugins, n_initialized;
 };
 
 void prism_cfg_set(prism_config *c, const char *key, const char *val) {
@@ -343,8 +343,6 @@ static int load_one(prism_runtime *rt, const char *file, const char *want_name) 
     }
     rt->plugins[rt->n_plugins].desc = d;
     rt->plugins[rt->n_plugins].dl = dl;
-    rt->plugins[rt->n_plugins].seq = rt->n_plugins;
-    rt->plugins[rt->n_plugins].started = 0;
     rt->n_plugins++;
     return 0;
 }
@@ -510,6 +508,7 @@ prism_runtime *prism_boot_with_config(int argc, char **argv, unsigned flags,
             prism_shutdown(rt);
             return NULL;
         }
+        rt->n_initialized++;
     }
 
     if (!(flags & PRISM_BOOT_NO_START)) {
@@ -519,11 +518,9 @@ prism_runtime *prism_boot_with_config(int argc, char **argv, unsigned flags,
             host_log(&rt->host, PRISM_LOG_DEBUG, "start %s", p->desc->name);
             if (p->desc->start(p->desc) != 0) {
                 host_log(&rt->host, PRISM_LOG_ERROR, "plugin '%s' failed to start", p->desc->name);
-                rt->n_plugins = i;
                 prism_shutdown(rt);
                 return NULL;
             }
-            p->started = 1;
         }
     }
     return rt;
@@ -533,12 +530,11 @@ prism_runtime *prism_boot(int argc, char **argv) { return prism_boot_ex(argc, ar
 
 void prism_shutdown(prism_runtime *rt) {
     if (!rt) return;
-    for (int i = rt->n_plugins - 1; i >= 0; i--) {
+    for (int i = rt->n_initialized - 1; i >= 0; i--) {
         plug_t *p = &rt->plugins[i];
-        if (p->started && p->desc->stop) {
+        if (p->desc->stop) {
             host_log(&rt->host, PRISM_LOG_DEBUG, "stop %s", p->desc->name);
             p->desc->stop(p->desc);
-            p->started = 0;
         }
     }
     free_runtime(rt);

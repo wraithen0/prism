@@ -19,22 +19,15 @@ static void dotv_f32(float *out, const float *w, const float *x, int n, int d) {
 #endif
     for (int j = 0; j < d; j++) {
         const float *row = w + (size_t)j * n;
-        __m256 acc = _mm256_setzero_ps();
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = acc0, acc2 = acc0, acc3 = acc0;
         int i = 0;
         for (; i + 32 <= n; i += 32) {
-            __m256 a0 = _mm256_loadu_ps(row + i);
-            __m256 a1 = _mm256_loadu_ps(row + i + 8);
-            __m256 a2 = _mm256_loadu_ps(row + i + 16);
-            __m256 a3 = _mm256_loadu_ps(row + i + 24);
-            __m256 b0 = _mm256_loadu_ps(x + i);
-            __m256 b1 = _mm256_loadu_ps(x + i + 8);
-            __m256 b2 = _mm256_loadu_ps(x + i + 16);
-            __m256 b3 = _mm256_loadu_ps(x + i + 24);
-            acc = _mm256_fmadd_ps(a0, b0, acc);
-            acc = _mm256_fmadd_ps(a1, b1, acc);
-            acc = _mm256_fmadd_ps(a2, b2, acc);
-            acc = _mm256_fmadd_ps(a3, b3, acc);
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i),      _mm256_loadu_ps(x + i),      acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i + 8),  _mm256_loadu_ps(x + i + 8),  acc1);
+            acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i + 16), _mm256_loadu_ps(x + i + 16), acc2);
+            acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i + 24), _mm256_loadu_ps(x + i + 24), acc3);
         }
+        __m256 acc = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
         for (; i + 8 <= n; i += 8)
             acc = _mm256_fmadd_ps(_mm256_loadu_ps(row + i), _mm256_loadu_ps(x + i), acc);
         if (i < n) {
@@ -43,7 +36,6 @@ static void dotv_f32(float *out, const float *w, const float *x, int n, int d) {
             __attribute__((aligned(32))) float xtmp[8] = { 0 };
             memcpy(xtmp, x + i, (size_t)(n - i) * 4);
             acc = _mm256_fmadd_ps(_mm256_load_ps(tmp), _mm256_load_ps(xtmp), acc);
-            i = n;
         }
         __m128 lo = _mm256_castps256_ps128(acc), hi = _mm256_extractf128_ps(acc, 1);
         lo = _mm_add_ps(lo, hi);
@@ -55,7 +47,14 @@ static void dotv_f32(float *out, const float *w, const float *x, int n, int d) {
     }
 }
 
-static inline float h2f(uint16_t h) { return prism_f16_to_f32(h); }
+/* Keep the normal block-scale path inline without requiring F16C on AVX2 hosts. */
+static inline float h2f(uint16_t h) {
+    unsigned e = h & 0x7c00u;
+    if (e == 0 || e == 0x7c00u) return prism_f16_to_f32(h);
+    uint32_t bits = ((uint32_t)(h & 0x8000u) << 16) |
+                    (((uint32_t)(h & 0x7fffu) << 13) + (112u << 23));
+    return _mm_cvtss_f32(_mm_castsi128_ps(_mm_cvtsi32_si128((int)bits)));
+}
 
 static void dotv_q8_0(float *out, const void *w, const float *x, int n, int d) {
     const uint8_t *W = w;

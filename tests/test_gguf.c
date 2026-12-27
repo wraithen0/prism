@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static uint32_t rs = 42;
 static float frand(void) {
@@ -31,29 +32,13 @@ static void wmeta_u32(FILE *f, const char *key, uint32_t v) {
     fwrite(&t, 4, 1, f);
     fwrite(&v, 4, 1, f);
 }
-static void wstrv(FILE *f, const char *s) {
-    uint64_t n = strlen(s);
-    fwrite(&n, 8, 1, f);
-    fwrite(s, 1, n, f);
-}
-
-static void wtensor(FILE *f, const char *name, long long ne0, long long ne1, int type,
-                    const void *data, size_t bytes, long long *cur_off, long long align) {
-    wstrv(f, name);
-    uint32_t nd = ne1 > 1 ? 2 : 1;
-    fwrite(&nd, 4, 1, f);
-    uint64_t dims[2] = { (uint64_t)ne0, (uint64_t)ne1 };
-    fwrite(dims, 8, (size_t)nd, f);
-    fwrite(&type, 4, 1, f);
-    *cur_off = (*cur_off + align - 1) / align * align;
-    fwrite(cur_off, 8, 1, f);
-
-    (void)data;
-    (void)bytes;
-    (void)f;
-}
-
-typedef struct { char name[64]; long long ne0, ne1; int type; const void *data; size_t bytes; } tent_t;
+typedef struct {
+    char name[64];
+    long long ne0, ne1, ne2;
+    int rank, type;
+    const void *data;
+    size_t bytes;
+} tent_t;
 
 static void ab32(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
 static void ab64(FILE *f, uint64_t v) { fwrite(&v, 8, 1, f); }
@@ -61,6 +46,7 @@ static void akey(FILE *f, const char *s) { ab64(f, (uint64_t)strlen(s)); fwrite(
 
 static FILE *amake(const char *path, uint64_t nt, uint64_t nkv) {
     FILE *f = fopen(path, "wb");
+    assert(f);
     ab32(f, 0x46554747u); ab32(f, 3); ab64(f, nt); ab64(f, nkv);
     return f;
 }
@@ -78,41 +64,32 @@ static void add_tensor(const char *name, long long ne0, long long ne1, int type,
                        const void *data, size_t bytes) {
     tent_t *t = &g_tensors[g_nt++];
     snprintf(t->name, sizeof t->name, "%s", name);
-    t->ne0 = ne0; t->ne1 = ne1; t->type = type; t->data = data; t->bytes = bytes;
+    t->ne0 = ne0; t->ne1 = ne1; t->rank = ne1 > 1 ? 2 : 1;
+    t->type = type; t->data = data; t->bytes = bytes;
 }
 
-static int write_gguf(const char *path) {
-    FILE *f = fopen(path, "wb");
-    if (!f) return -1;
-    const long long align = 32;
-    uint32_t magic = 0x46554747u, version = 3;
-
-    uint64_t n_tensors = g_nt, n_kv = 10;
-    fwrite(&magic, 4, 1, f);
-    fwrite(&version, 4, 1, f);
-    fwrite(&n_tensors, 8, 1, f);
-    fwrite(&n_kv, 8, 1, f);
+static int write_gguf(const char *path, const char *arch, float rope_base, uint32_t heads) {
+    FILE *f = amake(path, g_nt, 11);
     wmeta_u32(f, "general.architecture.is_dummy", 0);
 
-    wstrv(f, "general.architecture");
-    uint32_t t8 = 8;
-    fwrite(&t8, 4, 1, f);
-    wstr(f, "llama");
+    akey(f, "general.architecture");
+    ab32(f, 8);
+    wstr(f, arch);
     wmeta_u32(f, "llama.embedding_length", DIM);
     wmeta_u32(f, "llama.feed_forward_length", HID);
     wmeta_u32(f, "llama.block_count", NL);
-    wmeta_u32(f, "llama.attention.head_count", NH);
+    wmeta_u32(f, "llama.attention.head_count", heads);
     wmeta_u32(f, "llama.attention.head_count_kv", NKV);
     wmeta_u32(f, "llama.vocab_size", VOCAB);
     wmeta_u32(f, "llama.context_length", SEQ);
+    akey(f, "llama.rope.freq_base");
+    ab32(f, 6);
+    fwrite(&rope_base, sizeof(rope_base), 1, f);
 
-    wstrv(f, "tokenizer.ggml.tokens");
-    uint32_t t9 = 9;
-    fwrite(&t9, 4, 1, f);
-    uint32_t te = 8;
-    fwrite(&te, 4, 1, f);
-    uint64_t tn = VOCAB;
-    fwrite(&tn, 8, 1, f);
+    akey(f, "tokenizer.ggml.tokens");
+    ab32(f, 9);
+    ab32(f, 8);
+    ab64(f, VOCAB);
     char tok[16];
     for (int i = 0; i < VOCAB; i++) {
         snprintf(tok, sizeof tok, "t%d", i);
@@ -122,30 +99,166 @@ static int write_gguf(const char *path) {
     long long off = 0;
     for (int i = 0; i < g_nt; i++) {
         tent_t *t = &g_tensors[i];
-        wstrv(f, t->name);
-        uint32_t nd = t->ne1 > 1 ? 2 : 1;
-        fwrite(&nd, 4, 1, f);
-        uint64_t dims[2] = { (uint64_t)t->ne0, (uint64_t)t->ne1 };
-        fwrite(dims, 8, (size_t)nd, f);
-        fwrite(&t->type, 4, 1, f);
-        off = (off + align - 1) / align * align;
-        fwrite(&off, 8, 1, f);
+        uint64_t dims[4] = { (uint64_t)t->ne0, t->ne1 ? (uint64_t)t->ne1 : 1,
+                             t->ne2 ? (uint64_t)t->ne2 : 1, 1 };
+        off = (off + 31) / 32 * 32;
+        atensor(f, t->name, (uint32_t)t->rank, dims, (uint32_t)t->type, (uint64_t)off);
         off += (long long)t->bytes;
     }
 
-    long pos = ftell(f);
-    long pad = (long)((align - (pos % align)) % align);
-    for (long i = 0; i < pad; i++) fputc(0, f);
     for (int i = 0; i < g_nt; i++) {
         long cur = ftell(f);
-        long a = (long)align;
-        long want = (cur + a - 1) / a * a;
-        for (long j = cur; j < want; j++) fputc(0, f);
+        while (cur++ % 32) fputc(0, f);
         fwrite(g_tensors[i].data, 1, g_tensors[i].bytes, f);
     }
     fclose(f);
-    (void)wtensor;
     return 0;
+}
+
+static prism_runtime *boot_model(const char *path, int avx2) {
+    char *argv[] = {"test_gguf_weights", "--boot.plugins",
+                    avx2 ? "kernel.avx2,model.llama2c" : "kernel.ref,model.llama2c",
+                    "--kernels.active", avx2 ? "kernel.avx2" : "kernel.ref",
+                    "--model.path", (char *)path, "--log.level", "warn", NULL};
+    return prism_boot(9, argv);
+}
+
+static void last_logits(const char *path, int avx2, int shared, float out[VOCAB]) {
+    prism_runtime *rt = boot_model(path, avx2);
+    assert(rt);
+    prism_host *h = prism_runtime_host(rt);
+    prism_service *ms = h->require(h, "model.llama2c");
+    const prism_model_iface *mi = ms->iface;
+    assert(mi->meta(ms->state)->shared_classifier == shared);
+    const float *logits = NULL;
+    for (int pos = 0; pos < 5; pos++) {
+        logits = mi->forward(ms->state, "hello"[pos], pos);
+        assert(logits);
+    }
+    memcpy(out, logits, VOCAB * sizeof(float));
+    prism_shutdown(rt);
+}
+
+static void check_mixed_gguf(const char *path, const void *emb_q8) {
+    tent_t *token = &g_tensors[0], *down = NULL, *output = &g_tensors[g_nt - 1];
+    for (int i = 0; i < g_nt; i++)
+        if (!strcmp(g_tensors[i].name, "blk.0.ffn_down.weight")) down = &g_tensors[i];
+    assert(down && !strcmp(output->name, "output.weight"));
+    const tent_t orig_token = *token, orig_down = *down;
+    float fp32[DIM][HID], expected[VOCAB], actual[VOCAB], shorter_rope[VOCAB];
+    uint8_t q4_1[2][DIM][HID / 32][20];
+    for (int r = 0; r < DIM; r++) {
+        for (int b = 0; b < HID / 32; b++) {
+            uint8_t *q = q4_1[0][r][b];
+            /* Exact half values d=1/128 and m=-1/16, with asymmetric low/high nibbles. */
+            memcpy(q, (uint8_t[]){0x00, 0x20, 0x00, 0xac}, 4);
+            for (int i = 0; i < 16; i++) {
+                int lo = (i + r + b) % 16, hi = (3 * i + 2 * r + b) % 16;
+                q[4 + i] = (uint8_t)(lo | (hi << 4));
+                fp32[r][32 * b + i] = (lo - 8) / 128.0f;
+                fp32[r][32 * b + 16 + i] = (hi - 8) / 128.0f;
+            }
+        }
+    }
+    memcpy(q4_1[1], q4_1[0], sizeof(q4_1[0]));
+    token->type = PRISM_GGUF_T_Q8_0;
+    token->data = emb_q8;
+    token->bytes = (size_t)VOCAB * (DIM / 32) * 34;
+    g_nt--; /* Omitting the output is the only way to request tied embeddings. */
+    down->data = fp32;
+    assert(write_gguf(path, "llama", 9.0f, NH) == 0);
+    last_logits(path, 0, 1, shorter_rope);
+    assert(write_gguf(path, "llama", 100000.0f, NH) == 0);
+    last_logits(path, 0, 1, expected);
+    double rope_delta = 0;
+    for (int i = 0; i < VOCAB; i++) rope_delta += fabs(expected[i] - shorter_rope[i]);
+    assert(rope_delta > 0.001);
+
+    down->type = PRISM_GGUF_T_Q4_1;
+    down->data = q4_1;
+    down->bytes = sizeof(q4_1[0]);
+    assert(write_gguf(path, "llama", 100000.0f, NH) == 0);
+    last_logits(path, 0, 1, actual);
+    for (int i = 0; i < VOCAB; i++) assert(fabsf(actual[i] - expected[i]) < 1e-6f);
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+        last_logits(path, 1, 1, actual);
+        for (int i = 0; i < VOCAB; i++) assert(fabsf(actual[i] - expected[i]) < 1e-4f);
+    }
+#endif
+    for (int i = 0; i < g_nt; i++) g_tensors[i].rank = 4;
+    assert(write_gguf(path, "llama", 100000.0f, NH) == 0);
+    last_logits(path, 0, 1, actual);
+    for (int i = 0; i < VOCAB; i++) assert(fabsf(actual[i] - expected[i]) < 1e-6f);
+    for (int i = 0; i < g_nt; i++) g_tensors[i].rank = g_tensors[i].ne1 > 1 ? 2 : 1;
+
+    uint16_t bf16[DIM][HID];
+    for (int r = 0; r < DIM; r++) {
+        for (int c = 0; c < HID; c++) {
+            uint32_t bits;
+            memcpy(&bits, &fp32[r][c], sizeof(bits));
+            bf16[r][c] = (uint16_t)(bits >> 16);
+        }
+    }
+    down->type = 30; /* GGML BF16, independent of Prism's enum. */
+    down->data = bf16;
+    down->bytes = sizeof(bf16);
+    assert(write_gguf(path, "llama", 100000.0f, NH) == 0);
+    last_logits(path, 0, 1, actual);
+    for (int i = 0; i < VOCAB; i++) assert(fabsf(actual[i] - expected[i]) < 1e-6f);
+    down->type = PRISM_GGUF_T_Q4_1;
+    down->data = q4_1;
+    down->bytes = sizeof(q4_1[0]);
+
+    assert(write_gguf(path, "unsupported", 100000.0f, NH) == 0);
+    assert(!boot_model(path, 0));
+    assert(write_gguf(path, "llama", 100000.0f, 0) == 0);
+    assert(!boot_model(path, 0));
+    down->ne0 = HID - 1; /* Elements still divide by the block length; individual rows do not. */
+    assert(write_gguf(path, "llama", 100000.0f, NH) == 0);
+    assert(!boot_model(path, 0));
+    down->ne0 = HID;
+    down->rank = 3;
+    down->ne2 = 2; /* Same leading dimensions, fully backed, but not logically a matrix. */
+    down->bytes = sizeof(q4_1);
+    assert(write_gguf(path, "llama", 100000.0f, NH) == 0);
+    assert(!boot_model(path, 0));
+    down->rank = 2;
+    down->ne2 = 1;
+    down->bytes = sizeof(q4_1[0]);
+    snprintf(down->name, sizeof(down->name), "blk.0.ffn_other.weight");
+    assert(write_gguf(path, "llama", 100000.0f, NH) == 0);
+    assert(!boot_model(path, 0));
+    *down = orig_down;
+
+    g_nt++;
+    output->type = 12; /* GGML Q4_K is not supported, and must never imply tied weights. */
+    assert(write_gguf(path, "llama", 100000.0f, NH) == 0);
+    assert(!boot_model(path, 0));
+    output->type = 34; /* GGML TQ1_0, not BF16. */
+    assert(write_gguf(path, "llama", 100000.0f, NH) == 0);
+    assert(!boot_model(path, 0));
+    output->type = PRISM_GGUF_T_F32;
+    output->bytes--;
+    assert(write_gguf(path, "llama", 100000.0f, NH) == 0);
+    assert(!boot_model(path, 0));
+    output->bytes++;
+    *token = orig_token;
+}
+
+static void check_cli_error(const char *path) {
+    char *argv[] = {"test_gguf_cli", "--boot.plugins",
+                    "kernel.ref,model.llama2c,tok.byte,sampler.basic,loop.generate,io.cli",
+                    "--model.path", (char *)path, "--log.level", "warn", NULL};
+    prism_runtime *rt = prism_boot(7, argv);
+    assert(rt);
+    prism_host *h = prism_runtime_host(rt);
+    prism_service *io = h->require(h, "io.cli");
+    char prompt[SEQ + 1];
+    memset(prompt, 'a', SEQ);
+    prompt[SEQ] = 0;
+    assert(((const prism_io_iface *)io->iface)->run(io->state, prompt) == 1);
+    prism_shutdown(rt);
 }
 
 #define MAXCAP 64
@@ -170,6 +283,8 @@ int main(void) {
     float *norms = malloc((size_t)(2 * NL + 1) * DIM * 4);
     void *wq_q8 = malloc((size_t)NL * DIM * q8b);
     void *wk_q4 = malloc((size_t)NL * (long long)DIM * NKV * (DIM / NH) / 32 * 18);
+    void *emb_q8 = malloc((size_t)VOCAB * q8b);
+    assert(emb_q8);
     assert(emb && wq && wk && wv && wo && w1 && w2 && w3 && norms && wq_q8 && wk_q4);
 
     for (int i = 0; i < VOCAB * DIM; i++) emb[i] = frand() * 0.1f;
@@ -189,6 +304,7 @@ int main(void) {
     prism_service *ks = h0->require(h0, "kernel.ref");
     const prism_kernels *K = ks->iface;
     K->quantize_q8_0(wq_q8, wq, DIM, NL * DIM);
+    K->quantize_q8_0(emb_q8, emb, DIM, VOCAB);
     K->quantize_q4_0(wk_q4, wk, DIM, NL * NKV * (DIM / NH));
     prism_shutdown(rt0);
 
@@ -216,8 +332,11 @@ int main(void) {
     add_tensor("output_norm.weight", DIM, 0, 0, norms + 4 * DIM, (size_t)DIM * 4);
     add_tensor("output.weight", DIM, VOCAB, 0, emb, (size_t)VOCAB * DIM * 4);
 
-    const char *path = "/tmp/prism-test.gguf";
-    assert(write_gguf(path) == 0);
+    char path[] = "/tmp/prism-test-gguf.XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    close(fd);
+    assert(write_gguf(path, "llama", 10000.0f, NH) == 0);
 
     prism_gguf *g = NULL;
     assert(prism_gguf_open(NULL, path, &g) == 0);
@@ -280,6 +399,9 @@ int main(void) {
     for (int i = 0; i < 8; i++) assert(first[i] == cap_ids[i]);
 
     prism_shutdown(rt);
+    check_cli_error(path);
+    check_mixed_gguf(path, emb_q8);
+    assert(remove(path) == 0);
 
     {
         prism_gguf *ax = NULL;
@@ -295,11 +417,6 @@ int main(void) {
         fclose(f);
         assert(prism_gguf_open(NULL, "/tmp/prism-adv-off.gguf", &ax) == 0);
         assert(prism_gguf_tensor(ax, "blk.0.attn_q.weight", &dp, &dt, &m0, &m1) == -1);
-        prism_gguf_weights w;
-        memset(&w, 0, sizeof w);
-        assert(prism_gguf_weights_precompute(ax, &w, 1) == 0);
-        assert(prism_gguf_weight_get(&w, 0, 0) == NULL);
-        prism_gguf_weights_free(&w);
         prism_gguf_close(ax);
         remove("/tmp/prism-adv-off.gguf");
 
@@ -375,10 +492,6 @@ int main(void) {
         fclose(f);
         assert(prism_gguf_open(NULL, "/tmp/prism-adv-align.gguf", &ax) == 0);
         assert(prism_gguf_tensor(ax, "blk.0.attn_q.weight", &dp, &dt, &m0, &m1) == -1);
-        memset(&w, 0, sizeof w);
-        assert(prism_gguf_weights_precompute(ax, &w, 1) == 0);
-        assert(prism_gguf_weight_get(&w, 0, 0) == NULL);
-        prism_gguf_weights_free(&w);
         prism_gguf_close(ax);
         remove("/tmp/prism-adv-align.gguf");
 
@@ -438,9 +551,10 @@ int main(void) {
         prism_gguf_close(ax);
         remove("/tmp/prism-adv-nest.gguf");
     }
-    printf("test_gguf OK (GGUF v3 parsed, q8_0+q4_0+f32 tensors, %d deterministic tokens, "
-           "adversarial bounds battery passed)\n", r);
+    printf("test_gguf OK (mixed Q4_1/Q4_0/Q8_0, tied logits and RoPE parity, %d deterministic tokens, "
+           "adversarial GGUF and CLI errors)\n", r);
     free(emb); free(wq); free(wk); free(wv); free(wo);
     free(w1); free(w2); free(w3); free(norms); free(wq_q8); free(wk_q4);
+    free(emb_q8);
     return 0;
 }

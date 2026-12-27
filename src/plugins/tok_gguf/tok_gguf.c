@@ -1,17 +1,21 @@
 #define _GNU_SOURCE
 #include "prism/prism.h"
 
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define SPSPACE "\xE2\x96\x81"
-#define GPT2SPACE "\xC4\xA0"
-#define GPT2NL "\xC4\x8A"
+enum { TOK_LEGACY, TOK_SPM, TOK_GPT2, TOK_SMOLLM };
+enum { U_OTHER, U_LETTER, U_NUMBER, U_SPACE };
+int gguf_unicode_class(uint32_t cp);
 
-typedef struct { const char *s; int len; } piece_t;
-typedef struct { const char *s; int len; int id; int used; } vslot_t;
-typedef struct { char *key; int len; long long rank; int used; } rslot_t;
+typedef struct { const char *s; int len, special_next; } piece_t;
+typedef struct { const char *s; int len, id; } vslot_t;
+typedef struct { int a, b, token, rank; } rslot_t;
+typedef struct { const char *s; int len, id; } symbol_t;
 
 typedef struct ec_entry {
     char *text;
@@ -33,10 +37,13 @@ typedef struct {
     vslot_t *vt;
     size_t rcap;
     rslot_t *rt;
-    int *sym;
-    int sym_cap;
-    int has_merges;
-    int bos, eos;
+    symbol_t *sym;
+    size_t sym_cap;
+    const void *scores;
+    int engine, add_space, add_bos;
+    int bos, eos, unk;
+    int byte_ids[256], special[256];
+    uint8_t unicode_byte[324];
 
     ec_entry_t **ec_ht;
     int ec_ht_size;
@@ -47,43 +54,44 @@ typedef struct {
     long long ec_hits, ec_misses;
 } Tok;
 
-static uint64_t hash_bytes(const char *s, int len) {
-    uint64_t h = 1469598103934665603ULL;
+static uint64_t hash_more(uint64_t h, const char *s, int len) {
     for (int i = 0; i < len; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ULL; }
     return h;
 }
 
-static int tok_lookup(const Tok *t, const char *s, int len) {
-    size_t i = (size_t)hash_bytes(s, len) & (t->vcap - 1);
-    while (t->vt[i].used) {
-        if (t->vt[i].len == len && memcmp(t->vt[i].s, s, (size_t)len) == 0) return t->vt[i].id;
+static int tok_lookup_pair(const Tok *t, const char *s, int len, const char *b, int blen) {
+    uint64_t h = hash_more(hash_more(1469598103934665603ULL, s, len), b, blen);
+    size_t i = (size_t)h & (t->vcap - 1);
+    while (t->vt[i].s) {
+        const vslot_t *slot = &t->vt[i];
+        if (slot->len == len + blen && memcmp(slot->s, s, (size_t)len) == 0 &&
+            (!blen || memcmp(slot->s + len, b, (size_t)blen) == 0)) return slot->id;
         i = (i + 1) & (t->vcap - 1);
     }
     return -1;
 }
 
+static int tok_lookup(const Tok *t, const char *s, int len) {
+    return tok_lookup_pair(t, s, len, NULL, 0);
+}
+
 static void tok_insert(Tok *t, int id) {
     const char *s = t->vocab[id].s;
     int len = t->vocab[id].len;
-    size_t i = (size_t)hash_bytes(s, len) & (t->vcap - 1);
-    while (t->vt[i].used) i = (i + 1) & (t->vcap - 1);
-    t->vt[i] = (vslot_t){ s, len, id, 1 };
-}
-
-static long long rank_lookup(const Tok *t, const char *key, int len) {
-    if (!t->rt || t->rcap == 0) return -1;
-    size_t i = (size_t)hash_bytes(key, len) & (t->rcap - 1);
-    while (t->rt[i].used) {
-        if (t->rt[i].len == len && memcmp(t->rt[i].key, key, (size_t)len) == 0) return t->rt[i].rank;
-        i = (i + 1) & (t->rcap - 1);
+    size_t i = (size_t)hash_more(1469598103934665603ULL, s, len) & (t->vcap - 1);
+    while (t->vt[i].s) {
+        if (t->vt[i].len == len && memcmp(t->vt[i].s, s, (size_t)len) == 0) return;
+        i = (i + 1) & (t->vcap - 1);
     }
-    return -1;
+    t->vt[i] = (vslot_t){ s, len, id };
 }
 
-static void rank_insert(Tok *t, const char *key, int len, long long rank) {
-    size_t i = (size_t)hash_bytes(key, len) & (t->rcap - 1);
-    while (t->rt[i].used) i = (i + 1) & (t->rcap - 1);
-    t->rt[i] = (rslot_t){ memcpy(malloc((size_t)len), key, (size_t)len), len, rank, 1 };
+static rslot_t *rank_slot(const Tok *t, int a, int b) {
+    size_t i = (size_t)(((uint64_t)(unsigned)a * 0x9e3779b1u) ^ ((uint64_t)(unsigned)b * 0x85ebca77u));
+    i &= t->rcap - 1;
+    while (t->rt[i].token && (t->rt[i].a != a || t->rt[i].b != b))
+        i = (i + 1) & (t->rcap - 1);
+    return &t->rt[i];
 }
 
 static unsigned str_hash(const char *s) {
@@ -204,122 +212,219 @@ static void ec_free(Tok *t) {
     t->ec_ht = NULL;
 }
 
-static int utf8_len(unsigned char c) {
-    if (c < 0x80) return 1;
-    if ((c & 0xE0) == 0xC0) return 2;
-    if ((c & 0xF0) == 0xE0) return 3;
-    if ((c & 0xF8) == 0xF0) return 4;
+/* Invalid input octets remain individual bytes for byte-level tokenization. */
+static int utf8_read(const char *s, const char *end, uint32_t *cp) {
+    unsigned c = (unsigned char)*s;
+    if (c < 128) { *cp = c; return 1; }
+    int n = c >= 0xc2 && c <= 0xdf ? 2 : c >= 0xe0 && c <= 0xef ? 3 : c >= 0xf0 && c <= 0xf4 ? 4 : 1;
+    if (n > 1 && end - s >= n) {
+        uint32_t v = c & (0x7fu >> n);
+        int i = 1;
+        for (; i < n && ((unsigned char)s[i] & 0xc0) == 0x80; i++)
+            v = (v << 6) | ((unsigned char)s[i] & 0x3f);
+        if (i == n && v >= (n == 2 ? 0x80u : n == 3 ? 0x800u : 0x10000u) &&
+            v <= 0x10ffff && !(v >= 0xd800 && v <= 0xdfff)) {
+            *cp = v;
+            return n;
+        }
+    }
+    *cp = 0xfffd;
     return 1;
 }
 
-static int byte_token(char *buf, int byte) {
-    return snprintf(buf, 8, "<0x%02X>", byte);
+static int char_class(const char *p, const char *end, int *len) {
+    uint32_t cp;
+    *len = utf8_read(p, end, &cp);
+    return gguf_unicode_class(cp);
+}
+
+/* GPT-2 ByteLevel pre-tokenization; the SmolLM pre-type first isolates numbers. */
+static const char *gpt2_piece(const char *p, const char *end, int smollm) {
+    static const char *const contractions[] = {"'s", "'t", "'re", "'ve", "'m", "'ll", "'d"};
+    if (*p == '\'') {
+        for (size_t i = 0; i < sizeof(contractions) / sizeof(*contractions); i++) {
+            size_t n = strlen(contractions[i]);
+            if ((size_t)(end - p) >= n && memcmp(p, contractions[i], n) == 0) return p + n;
+        }
+    }
+    int len, cls = char_class(p, end, &len);
+    if (smollm && cls == U_NUMBER) return p + len;
+    if (*p == ' ' && end - p > 1) {
+        int next = char_class(p + 1, end, &len);
+        if (next != U_SPACE && !(smollm && next == U_NUMBER)) {
+            p++;
+            cls = next;
+        } else len = 1;
+    }
+    const char *last, *q = p;
+    int next = cls;
+    do {
+        last = q;
+        q += len;
+        if (q == end) return q;
+        next = char_class(q, end, &len);
+    } while (next == cls);
+    if (cls == U_SPACE && last > p && !(smollm && next == U_NUMBER)) return last;
+    return q;
+}
+
+static symbol_t vocab_symbol(const Tok *t, int id) {
+    return (symbol_t){ t->vocab[id].s, t->vocab[id].len, id };
+}
+
+static int merge_symbols(Tok *t, int n) {
+    if (!t->rt && !t->scores) return n;
+    while (n > 1) {
+        int best_i = -1, best_id = -1, best_rank = INT_MAX;
+        double best_score = -INFINITY;
+        for (int i = 0; i + 1 < n; i++) {
+            symbol_t a = t->sym[i], b = t->sym[i + 1];
+            if (t->scores) {
+                int id = tok_lookup_pair(t, a.s, a.len, b.s, b.len);
+                if (id < 0) continue;
+                double score = prism_gguf_num_at(t->scores, 6, id);
+                if (score > best_score) { best_score = score; best_id = id; best_i = i; }
+            } else if (a.id >= 0 && b.id >= 0) {
+                const rslot_t *pair = rank_slot(t, a.id, b.id);
+                if (pair->token && pair->rank < best_rank) {
+                    best_rank = pair->rank; best_id = pair->token - 1; best_i = i;
+                }
+            }
+        }
+        if (best_i < 0) break;
+        t->sym[best_i] = vocab_symbol(t, best_id);
+        n--;
+        memmove(t->sym + best_i + 1, t->sym + best_i + 2, (size_t)(n - best_i - 1) * sizeof(*t->sym));
+    }
+    return n;
+}
+
+static int encode_piece(Tok *t, const char *p, const char *end, int prefix, int *out, int max) {
+    int n = 0, used = 0;
+    if (t->engine >= TOK_GPT2) {
+        for (; p < end; p++) {
+            unsigned byte = (unsigned char)*p;
+            if (t->byte_ids[byte] < 0) {
+                /* A learned alphabet can omit bytes. Do not silently discard the input. */
+                t->host->log(t->host, PRISM_LOG_ERROR, "tok.gguf: byte 0x%02X is not in the BPE vocabulary", byte);
+                return -1;
+            }
+            t->sym[n++] = vocab_symbol(t, t->byte_ids[byte]);
+        }
+    } else {
+        if (prefix) {
+            int id = tok_lookup(t, SPSPACE, 3);
+            if (id >= 0) t->sym[n++] = vocab_symbol(t, id);
+        }
+        while (p < end) {
+            if (*p == ' ') {
+                int id = tok_lookup(t, SPSPACE, 3);
+                if (id >= 0) t->sym[n++] = vocab_symbol(t, id);
+                else t->sym[n++] = (symbol_t){p, 1, -1};
+                p++;
+                continue;
+            }
+            uint32_t cp;
+            int len = utf8_read(p, end, &cp);
+            int id = -1;
+            if (t->engine == TOK_LEGACY && !t->rt) {
+                for (int try_len = end - p < 64 ? (int)(end - p) : 64; try_len > 0; try_len--) {
+                    id = tok_lookup(t, p, try_len);
+                    if (id >= 0) { len = try_len; break; }
+                }
+            } else id = tok_lookup(t, p, len);
+            t->sym[n++] = (symbol_t){p, len, id};
+            p += len;
+        }
+    }
+    n = merge_symbols(t, n);
+    for (int i = 0; i < n; i++) {
+        symbol_t s = t->sym[i];
+        if (s.id >= 0) {
+            if (used == max) return -1;
+            out[used++] = s.id;
+        } else {
+            for (int j = 0; j < s.len; j++) {
+                int id = t->byte_ids[(unsigned char)s.s[j]];
+                if (used == max || (id < 0 && t->unk < 0)) return -1;
+                out[used++] = id < 0 ? t->unk : id;
+            }
+        }
+    }
+    return used;
+}
+
+static int special_at(const Tok *t, const char *p, const char *end) {
+    int best = -1, len = 0;
+    for (int i = t->special[(unsigned char)*p]; i >= 0; i = t->vocab[i].special_next) {
+        piece_t s = t->vocab[i];
+        if (s.len > len && end - p >= s.len && memcmp(s.s, p, (size_t)s.len) == 0) {
+            best = i;
+            len = s.len;
+        }
+    }
+    return best;
+}
+
+static int encode_text(Tok *t, const char *text, const char *end, int *out, int max) {
+    int emitted = 0;
+    for (const char *p = text; p < end;) {
+        int special = special_at(t, p, end);
+        if (special >= 0) {
+            if (emitted == max) return -1;
+            out[emitted++] = special;
+            p += t->vocab[special].len;
+            continue;
+        }
+        const char *q = p + 1;
+        while (q < end && special_at(t, q, end) < 0) q++;
+        for (const char *s = p; s < q;) {
+            const char *next = q;
+            if (t->engine >= TOK_GPT2) next = gpt2_piece(s, q, t->engine == TOK_SMOLLM);
+            else if (t->engine == TOK_LEGACY) {
+                next = s + 1;
+                while (next < q && *next != ' ') next++;
+            }
+            int prefix = t->engine < TOK_GPT2 && s == text && *s != ' ' && t->add_space;
+            size_t need = (size_t)(next - s) + prefix;
+            if (need > t->sym_cap) {
+                symbol_t *sym = realloc(t->sym, need * sizeof(*sym));
+                if (!sym) return -1;
+                t->sym = sym;
+                t->sym_cap = need;
+            }
+            int n = encode_piece(t, s, next, prefix, out + emitted, max - emitted);
+            if (n < 0) return -1;
+            emitted += n;
+            s = next;
+        }
+        p = q;
+    }
+
+    return emitted;
 }
 
 static int tk_encode(void *st, const char *text, int *out, int max) {
     Tok *t = st;
-
     ec_entry_t *cached = ec_lookup(t, text);
     if (cached) {
-        int n = cached->n_tokens < max ? cached->n_tokens : max;
-        memcpy(out, cached->tokens, (size_t)n * sizeof(int));
-        return n;
+        if (cached->n_tokens > max) return -1;
+        memcpy(out, cached->tokens, (size_t)cached->n_tokens * sizeof(int));
+        return cached->n_tokens;
     }
-
-    int n = (int)strlen(text);
-    if (t->sym_cap < n + 2) {
-        t->sym = realloc(t->sym, (size_t)(n + 2) * sizeof(int));
-        t->sym_cap = n + 2;
-    }
-    int emitted = 0;
-    for (int pos = 0; pos <= n && emitted < max; ) {
-
-        int start = pos;
-        if (pos < n && text[pos] == ' ') pos++;
-        while (pos < n && text[pos] != ' ') pos += utf8_len((unsigned char)text[pos]);
-        int wstart = start, wend = pos;
-        if (text[wstart] == ' ') wstart++;
-
-        int nsym = 0;
-        char bt[8];
-        int sp = tok_lookup(t, SPSPACE, 3);
-        if (sp < 0) sp = tok_lookup(t, GPT2SPACE, 2);
-        if (sp < 0 && wstart > start && text[start] == ' ') sp = 0;
-        if (wstart > start && text[start] == ' ') {
-            t->sym[nsym++] = sp;
-        } else if (start == 0 && sp >= 0) {
-            t->sym[nsym++] = sp;
-        }
-
-        if (t->has_merges) {
-
-            for (int p = wstart; p < wend; ) {
-                int cl = utf8_len((unsigned char)text[p]);
-                int id = tok_lookup(t, text + p, cl);
-                if (id < 0) {
-                    for (int b = 0; b < cl; b++) {
-                        byte_token(bt, (unsigned char)text[p + b]);
-                        id = tok_lookup(t, bt, (int)strlen(bt));
-                        t->sym[nsym++] = id < 0 ? 0 : id;
-                    }
-                } else {
-                    t->sym[nsym++] = id;
-                }
-                p += cl;
-            }
-            while (nsym > 1) {
-                long long best = -1;
-                int bi = -1;
-                for (int i = 0; i + 1 < nsym; i++) {
-                    char key[512];
-                    int la = t->vocab[t->sym[i]].len, lb = t->vocab[t->sym[i + 1]].len;
-                    if (la + lb + 1 > (int)sizeof key) continue;
-                    memcpy(key, t->vocab[t->sym[i]].s, (size_t)la);
-                    key[la] = 1;
-                    memcpy(key + la + 1, t->vocab[t->sym[i + 1]].s, (size_t)lb);
-                    long long r = rank_lookup(t, key, la + lb + 1);
-                    if (r >= 0 && (bi < 0 || r < best)) { best = r; bi = i; }
-                }
-                if (bi < 0) break;
-                int la = t->vocab[t->sym[bi]].len, lb = t->vocab[t->sym[bi + 1]].len;
-                char cat[512];
-                if (la + lb > (int)sizeof cat) break;
-                memcpy(cat, t->vocab[t->sym[bi]].s, (size_t)la);
-                memcpy(cat + la, t->vocab[t->sym[bi + 1]].s, (size_t)lb);
-                int merged = tok_lookup(t, cat, la + lb);
-                if (merged < 0) break;
-                t->sym[bi] = merged;
-                memmove(t->sym + bi + 1, t->sym + bi + 2, (size_t)(nsym - bi - 2) * sizeof(int));
-                nsym--;
-            }
-            for (int i = 0; i < nsym && emitted < max; i++) out[emitted++] = t->sym[i];
-        } else {
-
-            static const int GREEDY_MAXLEN = 64;
-            for (int p = wstart; p < wend && emitted < max; ) {
-                int maxl = wend - p < GREEDY_MAXLEN ? wend - p : GREEDY_MAXLEN;
-                int found = -1, flen = 0;
-                for (int L = maxl; L >= 1; L--) {
-                    int id = tok_lookup(t, text + p, L);
-                    if (id >= 0) { found = id; flen = L; break; }
-                }
-                if (found >= 0) { t->sym[nsym++] = found; p += flen; }
-                else {
-                    byte_token(bt, (unsigned char)text[p]);
-                    int id = tok_lookup(t, bt, (int)strlen(bt));
-                    t->sym[nsym++] = id < 0 ? 0 : id;
-                    p++;
-                }
-            }
-            for (int i = 0; i < nsym && emitted < max; i++) out[emitted++] = t->sym[i];
-        }
-        if (pos == start) break;
-    }
-
-    if (emitted > 0) {
-        ec_store(t, text, out, emitted);
-    }
-
+    size_t len = strlen(text);
+    if (len >= INT_MAX - 1 || max < 0) return -1;
+    int emitted;
+    if (t->engine == TOK_GPT2 && t->add_space && len && *text != ' ' &&
+        special_at(t, text, text + len) < 0) {
+        char *padded = malloc(len + 1);
+        if (!padded) return -1;
+        padded[0] = ' ';
+        memcpy(padded + 1, text, len);
+        emitted = encode_text(t, padded, padded + len + 1, out, max);
+        free(padded);
+    } else emitted = encode_text(t, text, text + len, out, max);
+    if (emitted >= 0) ec_store(t, text, out, emitted);
     return emitted;
 }
 
@@ -330,12 +435,34 @@ static const char *tk_decode(void *st, int token, int *len) {
     return t->dec[token];
 }
 
-static int tk_bos(void *st) { return ((Tok *)st)->bos; }
+static int tk_bos(void *st) {
+    Tok *t = st;
+    return t->add_bos || t->host->cfg_int(t->host, "generate.bos", -1) == 1 ? t->bos : -1;
+}
 static int tk_eos(void *st) { return ((Tok *)st)->eos; }
 
 static const prism_tok_iface IFACE = {
     .abi = PRISM_ABI, .encode = tk_encode, .decode = tk_decode, .bos = tk_bos, .eos = tk_eos,
 };
+
+static int gpt2_direct(unsigned b) {
+    return (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+}
+
+static void build_byte_ids(Tok *t) {
+    unsigned extra = 256;
+    for (unsigned b = 0; b < 256; b++) {
+        char marker[8];
+        int len;
+        if (t->engine >= TOK_GPT2) {
+            unsigned cp = gpt2_direct(b) ? b : extra++;
+            t->unicode_byte[cp] = (uint8_t)b;
+            if (cp < 128) { marker[0] = (char)cp; len = 1; }
+            else { marker[0] = (char)(0xc0 | (cp >> 6)); marker[1] = (char)(0x80 | (cp & 63)); len = 2; }
+        } else len = snprintf(marker, sizeof marker, "<0x%02X>", b);
+        t->byte_ids[b] = tok_lookup(t, marker, len);
+    }
+}
 
 static int build_decode(Tok *t) {
     t->dec = calloc((size_t)t->vocab_n, sizeof(char *));
@@ -347,7 +474,16 @@ static int build_decode(Tok *t) {
         char *d = malloc((size_t)n + 1);
         if (!d) return -1;
         int o = 0;
-        if (n == 6 && s[0] == '<' && s[1] == '0' && s[2] == 'x') {
+        if (t->engine >= TOK_GPT2) {
+            for (int p = 0; p < n;) {
+                uint32_t cp;
+                int l = utf8_read(s + p, s + n, &cp);
+                if ((cp < 256 && gpt2_direct(cp)) || (cp >= 256 && cp < sizeof(t->unicode_byte)))
+                    d[o++] = (char)t->unicode_byte[cp];
+                else { memcpy(d + o, s + p, (size_t)l); o += l; }
+                p += l;
+            }
+        } else if (n == 6 && s[0] == '<' && s[1] == '0' && s[2] == 'x') {
             int hi = s[3] <= '9' ? s[3] - '0' : (s[3] | 32) - 'a' + 10;
             int lo = s[4] <= '9' ? s[4] - '0' : (s[4] | 32) - 'a' + 10;
             if (hi >= 0 && hi < 16 && lo >= 0 && lo < 16 && s[5] == '>') {
@@ -356,8 +492,6 @@ static int build_decode(Tok *t) {
         } else {
             for (int p = 0; p < n; ) {
                 if (n - p >= 3 && memcmp(s + p, SPSPACE, 3) == 0) { d[o++] = ' '; p += 3; }
-                else if (n - p >= 2 && memcmp(s + p, GPT2SPACE, 2) == 0) { d[o++] = ' '; p += 2; }
-                else if (n - p >= 2 && memcmp(s + p, GPT2NL, 2) == 0) { d[o++] = '\n'; p += 2; }
                 else d[o++] = s[p++];
             }
         }
@@ -369,115 +503,169 @@ static int build_decode(Tok *t) {
 }
 
 static int tk_init(prism_plugin *self, prism_host *host) {
-    (void)self;
     Tok *t = calloc(1, sizeof *t);
     if (!t) return -1;
     t->host = host;
+    if (host->provide(host, "tok.gguf", &IFACE, t) != 0) {
+        free(t);
+        return -1;
+    }
     self->state = t;
-    return host->provide(host, "tok.gguf", &IFACE, t);
+    return 0;
 }
 
-static int tk_start(prism_plugin *self) {
-    Tok *t = self->state;
+static const char *next_string(const void **cursor, int *len, int v1) {
+    const char *s = prism_gguf_str_at_v(*cursor, 0, len, v1);
+    *cursor = s + *len;
+    return s;
+}
+
+static int token_id(Tok *t, const char *key, const char *legacy_key, int fallback, int *out) {
+    long long id = fallback;
+    int rc = prism_gguf_get_i64(t->g, key, &id);
+    if (rc == 1 && legacy_key) rc = prism_gguf_get_i64(t->g, legacy_key, &id);
+    if (rc < 0 || (rc == 0 && (id < -1 || id >= t->vocab_n))) {
+        t->host->log(t->host, PRISM_LOG_ERROR, "tok.gguf: invalid token ID '%s'", key);
+        return -1;
+    }
+    *out = id < t->vocab_n ? (int)id : -1;
+    return 0;
+}
+
+static int load_merges(Tok *t, const void *payload, long long count, int v1) {
+    if (count < 0 || count >= INT_MAX) return -1;
+    t->rcap = 16;
+    while (t->rcap < (size_t)count * 2) t->rcap <<= 1;
+    t->rt = calloc(t->rcap, sizeof(*t->rt));
+    if (!t->rt) return -1;
+    for (int i = 0; i < count; i++) {
+        int len;
+        const char *s = next_string(&payload, &len, v1);
+        const char *sep = memchr(s, ' ', (size_t)len);
+        if (!sep || sep == s || sep + 1 == s + len) goto bad;
+        int a_len = (int)(sep - s), b_len = len - a_len - 1;
+        int a = tok_lookup(t, s, a_len), b = tok_lookup(t, sep + 1, b_len);
+        int token = tok_lookup_pair(t, s, a_len, sep + 1, b_len);
+        if (a < 0 || b < 0 || token < 0) goto bad;
+        rslot_t *slot = rank_slot(t, a, b);
+        if (!slot->token) *slot = (rslot_t){ a, b, token + 1, i };
+        continue;
+    bad:
+        t->host->log(t->host, PRISM_LOG_ERROR, "tok.gguf: invalid BPE merge at index %d", i);
+        return -1;
+    }
+    return 0;
+}
+
+static int tk_load(Tok *t, const char *path) {
     prism_host *h = t->host;
-    int active = prism_is_active(h, "tokenizer.active", "tok.gguf", "tok.byte");
-    const char *path = h->cfg(h, "tokenizer.gguf_path", NULL);
-    if (!path) path = h->cfg(h, "model.path", NULL);
-    if (!path) {
-        if (!active) return 0;
-        h->log(h, PRISM_LOG_ERROR, "tok.gguf: no GGUF file (set tokenizer.gguf_path or model.path)");
-        return -1;
-    }
-
-    int magic_ok = 1;
-    FILE *mf = fopen(path, "rb");
-    if (mf) {
-        uint32_t magic = 0;
-        if (fread(&magic, 4, 1, mf) == 1) magic_ok = (magic == PRISM_GGUF_MAGIC);
-        fclose(mf);
-    }
-    if (!magic_ok) {
-        if (!active) {
-            h->log(h, PRISM_LOG_INFO, "tok.gguf: %s is not GGUF — declining (tokenizer.active=%s)",
-                   path, h->cfg(h, "tokenizer.active", "tok.byte"));
-            return 0;
-        }
-        h->log(h, PRISM_LOG_ERROR, "tok.gguf: %s: not a GGUF file", path);
-        return -1;
-    }
     if (prism_gguf_open(h, path, &t->g) != 0) return -1;
-
-    int et;
+    const char *model = "", *pre = "";
+    if (prism_gguf_get_str(t->g, "tokenizer.ggml.model", &model) < 0 ||
+        prism_gguf_get_str(t->g, "tokenizer.ggml.pre", &pre) < 0) {
+        h->log(h, PRISM_LOG_ERROR, "tok.gguf: invalid tokenizer model or pre-tokenizer metadata");
+        return -1;
+    }
+    if (!strcmp(model, "llama") && (!*pre || !strcmp(pre, "default"))) t->engine = TOK_SPM;
+    else if (!strcmp(model, "gpt2") && !strcmp(pre, "smollm")) t->engine = TOK_SMOLLM;
+    else if (!strcmp(model, "gpt2") && (!strcmp(pre, "gpt2") || !*pre)) t->engine = TOK_GPT2;
+    else if (*model || *pre) {
+        h->log(h, PRISM_LOG_ERROR, "tok.gguf: unsupported tokenizer model '%s' with pre-tokenizer '%s'", model, pre);
+        return -1;
+    }
+    int type, v1 = prism_gguf_v1(t->g);
     long long count;
     const void *payload;
-    if (prism_gguf_array(t->g, "tokenizer.ggml.tokens", &et, &count, &payload) != 0 || et != 8) {
-        if (!active) {
-            h->log(h, PRISM_LOG_INFO, "tok.gguf: %s has no tokenizer.ggml.tokens — declining", path);
-            return 0;
-        }
-        h->log(h, PRISM_LOG_ERROR, "tok.gguf: %s: no tokenizer.ggml.tokens string array", path);
+    if (prism_gguf_array(t->g, "tokenizer.ggml.tokens", &type, &count, &payload) != 0 ||
+        type != 8 || count <= 0 || count >= INT_MAX) {
+        h->log(h, PRISM_LOG_ERROR, "tok.gguf: %s: invalid tokenizer.ggml.tokens string array", path);
         return -1;
     }
     t->vocab_n = (int)count;
-    t->vocab = calloc((size_t)count, sizeof(piece_t));
-    if (!t->vocab) return -1;
+    t->vocab = calloc((size_t)count, sizeof(*t->vocab));
+    t->vcap = 16;
+    while (t->vcap < (size_t)count * 2) t->vcap <<= 1;
+    t->vt = calloc(t->vcap, sizeof(*t->vt));
+    if (!t->vocab || !t->vt) return -1;
+
+    const void *types = NULL;
+    long long ntypes;
+    if (prism_gguf_array(t->g, "tokenizer.ggml.token_type", &type, &ntypes, &types) == 0 &&
+        ((type != 4 && type != 5) || ntypes != count)) {
+        h->log(h, PRISM_LOG_ERROR, "tok.gguf: invalid tokenizer.ggml.token_type array");
+        return -1;
+    }
+    for (int b = 0; b < 256; b++) t->special[b] = -1;
     for (int i = 0; i < t->vocab_n; i++) {
-        int l;
-        t->vocab[i].s = prism_gguf_str_at_v(payload, i, &l, prism_gguf_v1(t->g));
-        t->vocab[i].len = l;
-    }
-
-    t->vcap = 1024;
-    while (t->vcap < (size_t)t->vocab_n * 4) t->vcap <<= 1;
-    t->vt = calloc(t->vcap, sizeof(vslot_t));
-    if (!t->vt) return -1;
-    for (int i = 0; i < t->vocab_n; i++) tok_insert(t, i);
-
-    if (build_decode(t) != 0) return -1;
-
-    if (prism_gguf_array(t->g, "tokenizer.ggml.merges", &et, &count, &payload) == 0 && et == 8) {
-        t->has_merges = 1;
-        t->rcap = 1024;
-        while (t->rcap < (size_t)count * 4) t->rcap <<= 1;
-        t->rt = calloc(t->rcap, sizeof(rslot_t));
-        if (!t->rt) return -1;
-        for (long long i = 0; i < count; i++) {
-            int l;
-            const char *m = prism_gguf_str_at_v(payload, i, &l, prism_gguf_v1(t->g));
-            const char *sp = memchr(m, ' ', (size_t)l);
-            if (!sp) continue;
-            int la = (int)(sp - m), lb = l - la - 1;
-            if (la <= 0 || lb <= 0 || la + lb + 1 > 512) continue;
-            char key[512];
-            memcpy(key, m, (size_t)la);
-            key[la] = 1;
-            memcpy(key + la + 1, sp + 1, (size_t)lb);
-            rank_insert(t, key, la + lb + 1, i);
+        piece_t *s = &t->vocab[i];
+        s->s = next_string(&payload, &s->len, v1);
+        double token_type = types ? prism_gguf_num_at(types, type, i) : 0;
+        if (s->len && (token_type == 3 || token_type == 4)) {
+            int b = (unsigned char)s->s[0];
+            s->special_next = t->special[b];
+            t->special[b] = i;
         }
+        tok_insert(t, i);
     }
 
-    t->bos = (int)prism_gguf_i64(t->g, "llama.bos_token_id", 1);
-    t->eos = (int)prism_gguf_i64(t->g, "llama.eos_token_id", 2);
-    if (t->bos >= t->vocab_n) t->bos = -1;
-    if (t->eos >= t->vocab_n) t->eos = -1;
+    if (t->engine == TOK_SPM) {
+        if (prism_gguf_array(t->g, "tokenizer.ggml.scores", &type, &count, &t->scores) != 0 ||
+            type != 6 || count != t->vocab_n) {
+            h->log(h, PRISM_LOG_ERROR, "tok.gguf: Llama SentencePiece BPE requires a score per token");
+            return -1;
+        }
+    } else {
+        int merges = prism_gguf_array(t->g, "tokenizer.ggml.merges", &type, &count, &payload);
+        if ((merges != 0 && t->engine >= TOK_GPT2) || (merges == 0 && type != 8)) {
+            h->log(h, PRISM_LOG_ERROR, "tok.gguf: BPE requires a tokenizer.ggml.merges string array");
+            return -1;
+        }
+        if (merges == 0 && load_merges(t, payload, count, v1) != 0) return -1;
+    }
 
+    int legacy_bos = t->engine >= TOK_GPT2 ? -1 : 1, legacy_eos = t->engine >= TOK_GPT2 ? -1 : 2;
+    if (token_id(t, "tokenizer.ggml.bos_token_id", "llama.bos_token_id", legacy_bos, &t->bos) ||
+        token_id(t, "tokenizer.ggml.eos_token_id", "llama.eos_token_id", legacy_eos, &t->eos) ||
+        token_id(t, "tokenizer.ggml.unknown_token_id", NULL, t->engine >= TOK_GPT2 ? -1 : 0, &t->unk))
+        return -1;
+    int add_bos = t->engine < TOK_GPT2, add_space = t->engine < TOK_GPT2, add_eos = 0;
+    if (prism_gguf_get_bool(t->g, "tokenizer.ggml.add_bos_token", &add_bos) < 0 ||
+        prism_gguf_get_bool(t->g, "tokenizer.ggml.add_space_prefix", &add_space) < 0 ||
+        prism_gguf_get_bool(t->g, "tokenizer.ggml.add_eos_token", &add_eos) < 0 ||
+        (add_bos && t->engine != TOK_LEGACY && t->bos < 0) || add_eos ||
+        (add_space && t->engine == TOK_SMOLLM)) {
+        h->log(h, PRISM_LOG_ERROR, "tok.gguf: invalid or unsupported special-token/space configuration");
+        return -1;
+    }
+    t->add_bos = add_bos;
+    t->add_space = add_space;
+    build_byte_ids(t);
+    if (build_decode(t)) return -1;
     ec_init(t);
-
-    h->log(h, PRISM_LOG_INFO, "tok.gguf: %s: vocab=%d", path, t->vocab_n);
+    h->log(h, PRISM_LOG_INFO, "tok.gguf: %s: vocab=%d tokenizer=%s%s%s", path, t->vocab_n,
+           *model ? model : "legacy", *pre ? "/" : "", pre);
     return 0;
 }
 
 static void tk_stop(prism_plugin *self) {
     Tok *t = self->state;
-    if (!t) return;
     if (t->g) prism_gguf_close(t->g);
     if (t->dec)
         for (int i = 0; i < t->vocab_n; i++) free(t->dec[i]);
-    if (t->rt)
-        for (size_t i = 0; i < t->rcap; i++) free(t->rt[i].key);
     ec_free(t);
     free(t->vocab); free(t->dec); free(t->dec_len); free(t->vt); free(t->rt); free(t->sym);
     free(t);
+    self->state = NULL;
+}
+
+static int tk_start(prism_plugin *self) {
+    Tok *t = self->state;
+    prism_host *h = t->host;
+    if (!prism_is_active(h, "tokenizer.active", "tok.gguf", "tok.byte")) return 0;
+    const char *path = h->cfg(h, "tokenizer.gguf_path", h->cfg(h, "model.path", NULL));
+    if (path) return tk_load(t, path);
+    h->log(h, PRISM_LOG_ERROR, "tok.gguf: no GGUF file (set tokenizer.gguf_path or model.path)");
+    return -1;
 }
 
 const prism_plugin *prism_plugin__tok_gguf(void) {

@@ -58,6 +58,17 @@ int main(void) {
     for (int i = 0; i < 64; i++) assert(fabsf(out1[i] - out2[i]) < 1e-4f * (fabsf(out1[i]) + 1e-3f));
     assert(fabsf(ref->dot_f32(v1, w1, 64) - avx->dot_f32(v1, w1, 64)) < 1e-3f * 64);
 
+    for (int width = 1; width <= 65; ++width) {
+        ref->dotv_f32(o_ref, Wf, X, width, 5);
+        avx->dotv_f32(o_avx, Wf, X, width, 5);
+        for (int row = 0; row < 5; ++row)
+            assert(fabsf(o_avx[row] - o_ref[row]) < 1e-5f);
+    }
+    const uint8_t scales[][34] = {{1, 0, 3}, {0, 0xbc, 2}, {0, 0x40, 4}};
+    const float unit[32] = {1};
+    avx->dotv_q8_0(o_avx, scales, unit, 32, 3);
+    assert(o_avx[0] == 3 * 0x1p-24f && o_avx[1] == -2 && o_avx[2] == 8);
+
     ref->dotv_f32(o_ref, Wf, X, N, D);
     avx->dotv_f32(o_avx, Wf, X, N, D);
     float maxerr = 0, mag = 0;

@@ -347,14 +347,30 @@ static void moe_unload(void *st) {
     if (!m) return;
     if (m->g) prism_gguf_close(m->g);
     if (m->ec) prism_expert_cache_free(m->ec);
-    for (int l = 0; l < m->n_layers; l++) {
-        for (int e = 0; e < m->n_experts; e++) {
-            free((void*)m->layer_weights[l].expert_gate[e]);
-        }
+    for (int l = 0; m->layer_weights && l < m->n_layers; l++) {
+        typeof(*m->layer_weights) *w = &m->layer_weights[l];
+        free((void *)w->wq); free((void *)w->wk);
+        free((void *)w->wv); free((void *)w->wo);
+        free((void *)w->attn_norm); free((void *)w->ffn_norm);
+        free((void *)w->gate_inp);
+        /* Each expert's three projections share a single allocation. */
+        for (int e = 0; w->expert_gate && e < m->n_experts; e++)
+            free((void *)w->expert_gate[e]);
+        free(w->expert_gate); free(w->expert_down); free(w->expert_up);
     }
+    free(m->tok_emb); free(m->rms_final); free(m->wcls);
+    free(m->x); free(m->xb); free(m->xb2); free(m->hb); free(m->hb2);
+    free(m->q); free(m->k); free(m->v); free(m->att); free(m->logits);
+    free(m->kb); free(m->vb);
     free(m->layer_weights);
     free(m->kcache);
     free(m->vcache);
+    *m = (MoeModel){.host = m->host};
+}
+
+static void moe_stop(prism_plugin *self) {
+    MoeModel *m = self->state;
+    moe_unload(m);
     free(m);
 }
 
@@ -367,7 +383,6 @@ static const prism_model_iface IFACE = {
 };
 
 static int moe_init(prism_plugin *self, prism_host *host) {
-    (void)self;
     MoeModel *m = calloc(1, sizeof(*m));
     if (!m) return -1;
     m->host = host;
@@ -378,46 +393,22 @@ static int moe_init(prism_plugin *self, prism_host *host) {
 static int moe_start(prism_plugin *self) {
     MoeModel *m = self->state;
     prism_host *h = m->host;
+    if (!prism_is_active(h, "model.active", "model.moe.gguf", "model.llama2c")) return 0;
 
     prism_service *ks = h->require(h, h->cfg(h, "kernels.active", "kernel.ref"));
     if (!ks) return -1;
     m->kern = (prism_kernels *)ks->iface;
 
-    int active = prism_is_active(h, "model.active", "model.moe.gguf", "model.llama2c");
     const char *path = h->cfg(h, "model.path", NULL);
     if (!path) {
-        if (!active) return 0;
         h->log(h, PRISM_LOG_ERROR, "model.moe.gguf: config 'model.path' is not set");
         return -1;
     }
 
-    int magic_ok = 1;
-    {
-        FILE *mf = fopen(path, "rb");
-        if (mf) {
-            uint32_t mg = 0;
-            if (fread(&mg, 4, 1, mf) == 1) magic_ok = (mg == PRISM_GGUF_MAGIC);
-            fclose(mf);
-        }
-        if (!magic_ok) {
-            if (!active) {
-                h->log(h, PRISM_LOG_INFO, "model.moe.gguf: %s is not GGUF — declining (model.active=%s)",
-                       path, h->cfg(h, "model.active", "model.llama2c"));
-                return 0;
-            }
-            h->log(h, PRISM_LOG_ERROR, "model.moe.gguf: %s: not a GGUF file", path);
-            return -1;
-        }
-    }
     if (prism_gguf_open(h, path, &m->g) != 0) return -1;
 
     const char *arch = prism_gguf_str(m->g, "general.architecture", "");
     if (strcmp(arch, "llama") != 0) {
-        if (!active) {
-            h->log(h, PRISM_LOG_INFO, "model.moe.gguf: architecture '%s' is not llama — declining", arch);
-            prism_gguf_close(m->g); m->g = NULL;
-            return 0;
-        }
         h->log(h, PRISM_LOG_ERROR, "model.moe.gguf: unsupported architecture '%s'", arch);
         return -1;
     }
@@ -429,6 +420,12 @@ static int moe_start(prism_plugin *self) {
     m->n_kv = (int)prism_gguf_i64(m->g, "llama.attention.head_count_kv", m->n_heads);
     m->vocab = (int)prism_gguf_i64(m->g, "llama.vocab_size", 0);
     m->seq_len = (int)prism_gguf_i64(m->g, "llama.context_length", 2048);
+    if (m->dim <= 0 || m->hidden <= 0 || m->n_layers <= 0 ||
+        m->n_heads <= 0 || m->n_kv <= 0 || m->dim % m->n_heads ||
+        m->n_heads % m->n_kv || m->seq_len <= 0 || m->vocab <= 0) {
+        h->log(h, PRISM_LOG_ERROR, "model.moe.gguf: invalid llama dimensions or head counts");
+        return -1;
+    }
     m->head_size = m->dim / m->n_heads;
     m->kv_dim = m->n_kv * m->head_size;
     m->kv_mul = m->n_heads / m->n_kv;
@@ -446,12 +443,6 @@ static int moe_start(prism_plugin *self) {
     }
 
     if (m->n_experts <= 1) {
-        if (!active) {
-            h->log(h, PRISM_LOG_INFO, "model.moe.gguf: %s has no MoE experts — declining (model.active=%s)",
-                   path, h->cfg(h, "model.active", "model.llama2c"));
-            prism_gguf_close(m->g); m->g = NULL;
-            return 0;
-        }
         h->log(h, PRISM_LOG_ERROR, "model.moe.gguf: %s has no MoE expert tensors (dense model?)", path);
         return -1;
     }
@@ -483,10 +474,13 @@ static int moe_start(prism_plugin *self) {
     m->vcache = malloc(m->kcache_bytes);
 
     m->layer_weights = calloc((size_t)m->n_layers, sizeof(*m->layer_weights));
+    if (!m->layer_weights) return -1;
     for (int l = 0; l < m->n_layers; l++) {
         m->layer_weights[l].expert_gate = calloc((size_t)m->n_experts, sizeof(float*));
         m->layer_weights[l].expert_down = calloc((size_t)m->n_experts, sizeof(float*));
         m->layer_weights[l].expert_up = calloc((size_t)m->n_experts, sizeof(float*));
+        if (!m->layer_weights[l].expert_gate || !m->layer_weights[l].expert_down ||
+            !m->layer_weights[l].expert_up) return -1;
     }
 
     for (int l = 0; l < m->n_layers; l++) {
@@ -568,7 +562,7 @@ const prism_plugin *prism_plugin__model_moe_gguf(void) {
     static prism_plugin p = {
         .abi = PRISM_ABI, .name = "model.moe.gguf", .version = "0.1.0",
         .layer = PRISM_LAYER_MODEL, .priority = 95,
-        .init = moe_init, .start = moe_start,
+        .init = moe_init, .start = moe_start, .stop = moe_stop,
     };
     return &p;
 }

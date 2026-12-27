@@ -15,14 +15,8 @@ float prism_f16_to_f32(uint16_t h) {
     int e = (h >> 10) & 31;
     uint32_t m = h & 0x3ffu;
     uint32_t u;
-    if (e == 0) {
-        if (m == 0) u = s;
-        else {
-            e = -1;
-            do { m <<= 1; e++; } while (!(m & 0x400u));
-            u = s | ((uint32_t)(127 - 15 + e) << 23) | ((m & 0x3ffu) << 13);
-        }
-    } else if (e == 31) u = s | 0x7f800000u | (m << 13);
+    if (e == 0) return (s ? -(float)m : (float)m) * 0x1p-24f;
+    if (e == 31) u = s | 0x7f800000u | (m << 13);
     else u = s | ((uint32_t)(e - 15 + 127) << 23) | (m << 13);
     float f;
     memcpy(&f, &u, 4);

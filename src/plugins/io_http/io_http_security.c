@@ -8,7 +8,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
+#include <stdio.h>
 
 static char **api_keys = NULL;
 static size_t n_api_keys = 0;
@@ -219,76 +219,32 @@ int http_security_apply_timeouts(int fd) {
     return 0;
 }
 
-int http_security_send_401(int sock) {
-    const char *resp =
-        "HTTP/1.1 401 Unauthorized\r\n"
-        "Content-Type: application/json\r\n"
-        "WWW-Authenticate: Bearer\r\n"
-        "Connection: close\r\n"
-        "Content-Length: 75\r\n"
-        "\r\n"
-        "{\"error\":{\"message\":\"Invalid or missing API key\",\"type\":\"auth_error\"}}";
-    size_t len = strlen(resp);
-    ssize_t sent = 0;
-    while ((size_t)sent < len) {
-        ssize_t n = write(sock, resp + sent, len - (size_t)sent);
-        if (n <= 0) return -1;
-        sent += n;
-    }
-    return (int)sent;
+static int send_error(HttpSocket sock, const char *status, const char *extra, const char *body) {
+    char response[512];
+    int n = snprintf(response, sizeof(response),
+                     "HTTP/1.1 %s\r\nContent-Type: application/json\r\n%s"
+                     "Connection: close\r\nContent-Length: %zu\r\n\r\n%s",
+                     status, extra, strlen(body), body);
+    if (n < 0 || (size_t)n >= sizeof(response)) return -1;
+    return http_write_all(sock, response, (size_t)n) == 0 ? n : -1;
 }
 
-int http_security_send_413(int sock) {
-    const char *resp =
-        "HTTP/1.1 413 Payload Too Large\r\n"
-        "Content-Type: application/json\r\n"
-        "Connection: close\r\n"
-        "Content-Length: 68\r\n"
-        "\r\n"
-        "{\"error\":{\"message\":\"Request too large\",\"type\":\"size_error\"}}";
-    size_t len = strlen(resp);
-    ssize_t sent = 0;
-    while ((size_t)sent < len) {
-        ssize_t n = write(sock, resp + sent, len - (size_t)sent);
-        if (n <= 0) return -1;
-        sent += n;
-    }
-    return (int)sent;
+int http_security_send_401(HttpSocket sock) {
+    return send_error(sock, "401 Unauthorized", "WWW-Authenticate: Bearer\r\n",
+                      "{\"error\":{\"message\":\"Invalid or missing API key\",\"type\":\"auth_error\"}}");
 }
 
-int http_security_send_429(int sock) {
-    const char *resp =
-        "HTTP/1.1 429 Too Many Requests\r\n"
-        "Content-Type: application/json\r\n"
-        "Retry-After: 1\r\n"
-        "Connection: close\r\n"
-        "Content-Length: 76\r\n"
-        "\r\n"
-        "{\"error\":{\"message\":\"Rate limit exceeded\",\"type\":\"rate_limit_error\"}}";
-    size_t len = strlen(resp);
-    ssize_t sent = 0;
-    while ((size_t)sent < len) {
-        ssize_t n = write(sock, resp + sent, len - (size_t)sent);
-        if (n <= 0) return -1;
-        sent += n;
-    }
-    return (int)sent;
+int http_security_send_413(HttpSocket sock) {
+    return send_error(sock, "413 Payload Too Large", "",
+                      "{\"error\":{\"message\":\"Request too large\",\"type\":\"size_error\"}}");
 }
 
-int http_security_send_500(int sock) {
-    const char *resp =
-        "HTTP/1.1 500 Internal Server Error\r\n"
-        "Content-Type: application/json\r\n"
-        "Connection: close\r\n"
-        "Content-Length: 79\r\n"
-        "\r\n"
-        "{\"error\":{\"message\":\"Internal server error\",\"type\":\"server_error\"}}";
-    size_t len = strlen(resp);
-    ssize_t sent = 0;
-    while ((size_t)sent < len) {
-        ssize_t n = write(sock, resp + sent, len - (size_t)sent);
-        if (n <= 0) return -1;
-        sent += n;
-    }
-    return (int)sent;
+int http_security_send_429(HttpSocket sock) {
+    return send_error(sock, "429 Too Many Requests", "Retry-After: 1\r\n",
+                      "{\"error\":{\"message\":\"Rate limit exceeded\",\"type\":\"rate_limit_error\"}}");
+}
+
+int http_security_send_500(HttpSocket sock) {
+    return send_error(sock, "500 Internal Server Error", "",
+                      "{\"error\":{\"message\":\"Internal server error\",\"type\":\"server_error\"}}");
 }

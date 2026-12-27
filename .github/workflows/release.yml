@@ -23,14 +23,17 @@ jobs:
         run: |
           test "$TAG" = "v$(make -s version)"
           sh tools/fetch_models.sh all "$PRISM_TEST_MODELS"
+      - name: Build verified static mbedTLS
+        run: sh tools/build_mbedtls.sh "$RUNNER_TEMP/mbedtls"
       - name: Rebuild and run all suites
-        run: make -j2 dist
+        run: make -j2 dist MBEDTLS_PATH="$RUNNER_TEMP/mbedtls"
       - name: Verify the actual release package
         run: |
           cd dist
           name="prism-$TAG-linux-x86_64"
           sha256sum -c "$name.tar.gz.sha256"
           tar -xzf "$name.tar.gz"
+          python3 ../tests/test_https.py --root "$name"
           cd "$name"
           python3 tools/check_models.py "$PRISM_TEST_MODELS"
       - name: Publish archive and digest

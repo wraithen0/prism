@@ -13,7 +13,7 @@ HELP_OBJS := $(BUILD)/llama2c_layout.o $(BUILD)/expert_cache.o $(BUILD)/gguf.o $
 PLUGINS  := kernel_ref kernel_avx2 model_llama2c model_moesyn model_mla model_moe_gguf tok_byte tok_bpe tok_gguf sampler_basic loop_generate bench_generate io_cli io_http cache_response loop_batch
 TESTS    := test_core test_kernels test_avx2 test_quant test_mxfp4 test_moe test_mla test_gguf test_tokgguf test_bench test_kv test_pipeline test_http test_chat_template test_e2e test_json test_kv_cache test_kvpool test_mem_pool test_batch test_prefill
 
-VERSION := 0.1.0
+VERSION := 0.1.1
 ARCHIVE := prism-v$(VERSION)-linux-x86_64
 RUNTIME := $(BUILD)/prism $(BUILD)/pack_model $(foreach p,$(PLUGINS),$(PLUGDIR)/libprism_$(p).so)
 
@@ -54,11 +54,8 @@ kernel_avx2_FLAGS := -mavx2 -mfma
 attention_opt_FLAGS := -mavx2 -mfma
 
 ifdef MBEDTLS_PATH
-  CFLAGS += -DPRISM_HTTP_USE_MBEDTLS -I$(MBEDTLS_PATH)/include
-  MBEDTLS_LIBS = -L$(MBEDTLS_PATH)/lib -lmbedtls -lmbedx509 -lmbedcrypto
-  io_http_SRCS = src/plugins/io_http/io_http.c src/plugins/io_http/io_http_json.c src/plugins/io_http/io_http_security.c src/plugins/io_http/io_http_sse.c src/plugins/io_http/io_http_tls.c
-else
-  io_http_SRCS = src/plugins/io_http/io_http.c src/plugins/io_http/io_http_json.c src/plugins/io_http/io_http_security.c src/plugins/io_http/io_http_sse.c src/plugins/io_http/io_http_tls.c
+  io_http_FLAGS := -DPRISM_HTTP_USE_MBEDTLS -I$(MBEDTLS_PATH)/include
+  io_http_LIBS := -L$(MBEDTLS_PATH)/lib -lmbedtls -lmbedx509 -lmbedcrypto -Wl,--exclude-libs,ALL
 endif
 
 define PLUGIN_RULE
@@ -66,11 +63,14 @@ $(PLUGDIR)/libprism_$(1).so: $$(wildcard src/plugins/$(1)/*.c) $(HELP_OBJS) incl
 	@mkdir -p $(PLUGDIR)
 	$$(CC) $$(CFLAGS) -Isrc/core $$($(1)_FLAGS) -fPIC -shared $$(filter %.c %.o,$$^) -o $$@ $$(LDLIBS) $$($(1)_LIBS)
 endef
-$(foreach p,$(filter-out io_http,$(PLUGINS)),$(eval $(call PLUGIN_RULE,$(p))))
+$(foreach p,$(PLUGINS),$(eval $(call PLUGIN_RULE,$(p))))
 
-$(PLUGDIR)/libprism_io_http.so: $(io_http_SRCS) $(HELP_OBJS) include/prism/prism.h src/core/kvpool.h
-	@mkdir -p $(PLUGDIR)
-	$(CC) $(CFLAGS) -Isrc/core -fPIC -shared $(io_http_SRCS) $(HELP_OBJS) -o $@ $(LDLIBS) $(MBEDTLS_LIBS)
+# Switching between plaintext and TLS builds must not reuse the other plugin.
+$(PLUGDIR)/libprism_io_http.so: $(wildcard src/plugins/io_http/*.h) $(BUILD)/.http-tls
+.PHONY: FORCE
+$(BUILD)/.http-tls: FORCE
+	@mkdir -p $(BUILD)
+	@printf '%s\n' '$(MBEDTLS_PATH)' | cmp -s - $@ || printf '%s\n' '$(MBEDTLS_PATH)' > $@
 
 plugins: $(foreach p,$(PLUGINS),$(PLUGDIR)/libprism_$(p).so)
 
@@ -123,7 +123,7 @@ dist: release
 	mkdir -p dist
 	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
 	    --transform='s,^,$(ARCHIVE)/,' -czf dist/$(ARCHIVE).tar.gz \
-	    LICENSE README.md RELEASE.md benchmarks/README.md benchmarks/generation.csv \
+	    LICENSE LICENSE.mbedtls README.md RELEASE.md benchmarks/README.md benchmarks/generation.csv \
 	    benchmarks/decode.csv benchmarks/kernels.csv tools/fetch_models.sh \
 	    tools/benchmark.py tools/check_models.py $(RUNTIME)
 	cd dist && sha256sum $(ARCHIVE).tar.gz > $(ARCHIVE).tar.gz.sha256

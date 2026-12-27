@@ -1,11 +1,9 @@
 #include "io_http_sse.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
-void sse_init(SseState *s, int sock, const char *stream_id) {
+void sse_init(SseState *s, HttpSocket sock, const char *stream_id) {
     memset(s, 0, sizeof(*s));
     s->sock = sock;
     strncpy(s->stream_id, stream_id, sizeof(s->stream_id) - 1);
@@ -19,16 +17,10 @@ int sse_start(SseState *s) {
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream\r\n"
         "Cache-Control: no-cache\r\n"
-        "Connection: keep-alive\r\n"
+        "Connection: close\r\n"
         "X-Accel-Buffering: no\r\n"
         "\r\n";
-    size_t len = strlen(headers);
-    ssize_t sent = 0;
-    while ((size_t)sent < len) {
-        ssize_t n = write(s->sock, headers + sent, len - (size_t)sent);
-        if (n <= 0) return -1;
-        sent += n;
-    }
+    if (http_write_all(s->sock, headers, strlen(headers)) != 0) return -1;
     s->in_progress = 1;
     return 0;
 }
@@ -45,6 +37,16 @@ static void json_escape(const char *s, size_t n, char *out, size_t cap) {
         else out[k++] = (char)c;
     }
     out[k] = 0;
+}
+
+static int send_event(SseState *s, const char *chunk) {
+    char event[8240];
+    int n = snprintf(event, sizeof(event), "event: message\ndata: %s\n\n", chunk);
+    if (n < 0 || (size_t)n >= sizeof(event) || http_write_all(s->sock, event, (size_t)n) != 0) {
+        s->in_progress = 0;
+        return -1;
+    }
+    return 0;
 }
 
 int sse_send_token(SseState *s, const char *piece, int piece_len,
@@ -74,21 +76,7 @@ int sse_send_token(SseState *s, const char *piece, int piece_len,
             s->stream_id, model_name, escaped);
     }
 
-    char event[8200];
-    int event_len = snprintf(event, sizeof(event),
-        "event: message\ndata: %s\n\n", chunk);
-
-    size_t total = (size_t)event_len;
-    ssize_t sent = 0;
-    while ((size_t)sent < total) {
-        ssize_t n = write(s->sock, event + sent, total - (size_t)sent);
-        if (n <= 0) {
-            s->in_progress = 0;
-            return -1;
-        }
-        sent += n;
-    }
-
+    if (send_event(s, chunk) != 0) return -1;
     s->token_count++;
     return 0;
 }
@@ -109,66 +97,13 @@ int sse_send_finish(SseState *s, const char *finish_reason, const char *model_na
             s->stream_id, model_name, finish_reason);
     }
 
-    char event[1040];
-    int event_len = snprintf(event, sizeof(event),
-        "event: message\ndata: %s\n\n", chunk);
-
-    size_t total = (size_t)event_len;
-    ssize_t sent = 0;
-    while ((size_t)sent < total) {
-        ssize_t n = write(s->sock, event + sent, total - (size_t)sent);
-        if (n <= 0) {
-            s->in_progress = 0;
-            return -1;
-        }
-        sent += n;
-    }
-    return 0;
+    return send_event(s, chunk);
 }
 
 int sse_send_done(SseState *s) {
     if (!s->in_progress) return 0;
 
     const char *done = "event: done\ndata: [DONE]\n\n";
-    size_t len = strlen(done);
-    ssize_t sent = 0;
-    while ((size_t)sent < len) {
-        ssize_t n = write(s->sock, done + sent, len - (size_t)sent);
-        if (n <= 0) {
-            s->in_progress = 0;
-            return -1;
-        }
-        sent += n;
-    }
     s->in_progress = 0;
-    return 0;
-}
-
-int sse_send_complete(int sock, const char *response, size_t response_len) {
-    char hdr[256];
-    int hdr_len = snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: %zu\r\n"
-        "Connection: close\r\n"
-        "\r\n",
-        response_len);
-
-    size_t total = (size_t)hdr_len;
-    ssize_t sent = 0;
-    while ((size_t)sent < total) {
-        ssize_t n = write(sock, hdr + sent, total - (size_t)sent);
-        if (n <= 0) return -1;
-        sent += n;
-    }
-
-    sent = 0;
-    total = response_len;
-    while ((size_t)sent < total) {
-        ssize_t n = write(sock, response + sent, total - (size_t)sent);
-        if (n <= 0) return -1;
-        sent += n;
-    }
-
-    return (int)(hdr_len + response_len);
+    return http_write_all(s->sock, done, strlen(done));
 }

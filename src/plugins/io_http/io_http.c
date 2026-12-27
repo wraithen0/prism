@@ -5,6 +5,7 @@
 #include "io_http_json.h"
 #include "io_http_security.h"
 #include "io_http_sse.h"
+#include "io_http_tls.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -51,6 +52,7 @@ typedef struct Http {
     void *cache_state;
 
     int batch_mode;
+    TlsConfig *tls;
 
     int max_requests;
     int max_threads;
@@ -72,7 +74,7 @@ typedef struct Http {
 
 typedef struct Conn {
     Http *h;
-    int sock;
+    HttpSocket sock;
     char client_ip[INET_ADDRSTRLEN];
 
     char *pieces;
@@ -237,18 +239,6 @@ static char *find_header(const char *req, size_t reqlen, size_t hdr_limit,
     return NULL;
 }
 
-static int write_all(int sock, const void *data, size_t len) {
-    const char *p = data;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t n = write(sock, p + off, len - off);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return -1;
-        off += (size_t)n;
-    }
-    return 0;
-}
-
 static char *json_body(size_t *out_len, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -266,7 +256,7 @@ static char *json_body(size_t *out_len, const char *fmt, ...) {
     return s;
 }
 
-static int send_400(int sock, const char *message) {
+static int send_400(HttpSocket sock, const char *message) {
     if (!message || !*message) message = "invalid JSON request";
     char *esc = malloc(strlen(message) * 6 + 1);
     if (!esc) return http_security_send_500(sock);
@@ -284,13 +274,13 @@ static int send_400(int sock, const char *message) {
                            "Content-Length: %zu\r\n\r\n",
                            blen);
     if (hdr_len < 0) { free(body); return -1; }
-    int rc = write_all(sock, hdr, (size_t)hdr_len);
-    if (rc == 0) rc = write_all(sock, body, blen);
+    int rc = http_write_all(sock, hdr, (size_t)hdr_len);
+    if (rc == 0) rc = http_write_all(sock, body, blen);
     free(body);
     return rc == 0 ? hdr_len + (int)blen : -1;
 }
 
-static int send_408(int sock) {
+static int send_408(HttpSocket sock) {
     static const char body[] =
         "{\"error\":{\"message\":\"request timeout\",\"type\":\"timeout_error\"}}";
     char hdr[160];
@@ -301,8 +291,8 @@ static int send_408(int sock) {
                            "Content-Length: %zu\r\n\r\n",
                            sizeof(body) - 1);
     if (hdr_len < 0) return -1;
-    if (write_all(sock, hdr, (size_t)hdr_len) != 0) return -1;
-    if (write_all(sock, body, sizeof(body) - 1) != 0) return -1;
+    if (http_write_all(sock, hdr, (size_t)hdr_len) != 0) return -1;
+    if (http_write_all(sock, body, sizeof(body) - 1) != 0) return -1;
     return hdr_len + (int)sizeof(body) - 1;
 }
 
@@ -314,7 +304,7 @@ enum {
     REQ_IDLE
 };
 
-static int read_request(Http *h, int sock, char *buf, size_t cap, size_t *have,
+static int read_request(Http *h, HttpSocket sock, char *buf, size_t cap, size_t *have,
                         size_t *out_len, long idle_budget_ms, long body_budget_ms) {
     size_t total = *have;
     long idle_waited = 0;
@@ -345,7 +335,7 @@ static int read_request(Http *h, int sock, char *buf, size_t cap, size_t *have,
 
         if (total >= cap) { *have = total; return REQ_TOO_LARGE; }
 
-        ssize_t n = recv(sock, buf + total, cap - total, 0);
+        ssize_t n = http_read(sock, buf + total, cap - total);
         if (n > 0) { total += (size_t)n; continue; }
         if (n == 0) { *have = total; return REQ_CLOSED; }
         int err = errno;
@@ -514,7 +504,7 @@ static const char *finish_reason(int stopped, int hit_eos) {
 
 enum { CONN_CLOSE = 0, CONN_KEEP = 1 };
 
-static int send_json(int sock, int keep, const char *extra, const char *body,
+static int send_json(HttpSocket sock, int keep, const char *extra, const char *body,
                      size_t len) {
     char hdr[256];
     int hdr_len = snprintf(hdr, sizeof(hdr),
@@ -522,8 +512,8 @@ static int send_json(int sock, int keep, const char *extra, const char *body,
                            "Content-Length: %zu\r\n%sConnection: %s\r\n\r\n",
                            len, extra ? extra : "", keep ? "keep-alive" : "close");
     if (hdr_len < 0) return -1;
-    int rc = write_all(sock, hdr, (size_t)hdr_len);
-    if (rc == 0 && len) rc = write_all(sock, body, len);
+    int rc = http_write_all(sock, hdr, (size_t)hdr_len);
+    if (rc == 0 && len) rc = http_write_all(sock, body, len);
     return rc;
 }
 
@@ -593,9 +583,6 @@ static int http_handle(Conn *c, const char *req, size_t reqlen) {
     }
 
     char *auth = find_header(req, reqlen, hdr_limit, "Authorization");
-    if (h->verbose) {
-        H->log(H, PRISM_LOG_DEBUG, "http: auth header: %s", auth ? auth : "(none)");
-    }
     int auth_ok = http_security_check_key(auth);
     free(auth);
     if (!auth_ok) {
@@ -995,8 +982,8 @@ static int http_handle(Conn *c, const char *req, size_t reqlen) {
                                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n"
                                "Content-Length: %zu\r\nConnection: close\r\n\r\n",
                                sizeof(err_body) - 1);
-        int rc = write_all(c->sock, hdr, (size_t)hdr_len);
-        if (rc == 0) rc = write_all(c->sock, err_body, sizeof(err_body) - 1);
+        if (http_write_all(c->sock, hdr, (size_t)hdr_len) == 0)
+            http_write_all(c->sock, err_body, sizeof(err_body) - 1);
         return CONN_CLOSE;
     }
 
@@ -1008,6 +995,7 @@ static int http_handle(Conn *c, const char *req, size_t reqlen) {
 static void *conn_thread(void *arg) {
     Conn *c = arg;
     Http *h = c->h;
+    if (http_socket_open(&c->sock, h->tls) != 0) goto done;
     size_t cap = http_security_get_max_size();
     if (cap > 1048576) cap = 1048576;
     char *buf = malloc(cap + 1);
@@ -1055,16 +1043,17 @@ static void *conn_thread(void *arg) {
     }
 
     free(buf);
+done:
     free(c->pieces);
     free(c->tok_end);
-    close(c->sock);
+    http_socket_close(c->sock);
     free(c);
 
     pthread_mutex_lock(&h->live_mtx);
+    sem_post(&h->slot_gate);
     h->live--;
     if (h->live <= 0) pthread_cond_broadcast(&h->live_cv);
     pthread_mutex_unlock(&h->live_mtx);
-    sem_post(&h->slot_gate);
     return NULL;
 }
 
@@ -1101,6 +1090,7 @@ static int http_run(void *st, const char *prompt) {
     if (h->max_threads > 256) h->max_threads = 256;
     h->keepalive_idle_ms = H->cfg_int(H, "http.keepalive_idle_ms", 5000);
     if (h->keepalive_idle_ms < POLL_SLICE_MS) h->keepalive_idle_ms = POLL_SLICE_MS;
+    if (tls_init(H, h->max_threads, &h->tls) != 0) return 1;
 
     if (sem_init(&h->slot_gate, 0, (unsigned)h->max_threads) != 0) {
         H->log(H, PRISM_LOG_ERROR, "io.http: cannot init slot semaphore");
@@ -1136,6 +1126,12 @@ static int http_run(void *st, const char *prompt) {
         close(fd);
         return 1;
     }
+    socklen_t addr_len = sizeof(addr);
+    if (getsockname(fd, (struct sockaddr *)&addr, &addr_len) != 0) {
+        H->log(H, PRISM_LOG_ERROR, "io.http: cannot determine listener address");
+        close(fd);
+        return 1;
+    }
 
     int backlog = h->max_threads * 2;
     if (backlog < 8) backlog = 8;
@@ -1150,8 +1146,8 @@ static int http_run(void *st, const char *prompt) {
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &atv, sizeof(atv));
 
     H->log(H, PRISM_LOG_INFO,
-           "io.http: serving on http://%s:%d (v1/completions, v1/chat/completions, v1/models, auth=%s, rate=%.0f/%.0f, threads=%d, template=%s)",
-           host, (int)H->cfg_int(H, "http.port", 8080),
+           "io.http: serving on %s://%s:%d (v1/completions, v1/chat/completions, v1/models, auth=%s, rate=%.0f/%.0f, threads=%d, template=%s)",
+           h->tls ? "https" : "http", host, (int)ntohs(addr.sin_port),
            n_api_keys > 0 ? "on" : "off",
            rate_per_sec, rate_burst, h->max_threads,
            H->cfg(H, "chat.template", PRISM_CHAT_TPL_PLAIN));
@@ -1180,18 +1176,18 @@ static int http_run(void *st, const char *prompt) {
 
         Conn *c = calloc(1, sizeof *c);
         if (!c) {
-            http_security_send_500(cs);
+            if (!h->tls) http_security_send_500((HttpSocket){.fd = cs});
             close(cs);
             sem_post(&h->slot_gate);
             continue;
         }
         c->h = h;
-        c->sock = cs;
+        c->sock.fd = cs;
         c->cappieces = 1024;
         c->pieces = malloc(c->cappieces);
         if (!c->pieces) {
+            if (!h->tls) http_security_send_500(c->sock);
             free(c);
-            http_security_send_500(cs);
             close(cs);
             sem_post(&h->slot_gate);
             continue;
@@ -1220,7 +1216,7 @@ static int http_run(void *st, const char *prompt) {
             pthread_mutex_unlock(&h->live_mtx);
             H->log(H, PRISM_LOG_ERROR, "io.http: cannot spawn connection thread (%s)",
                    strerror(prc));
-            http_security_send_500(cs);
+            if (!h->tls) http_security_send_500(c->sock);
             close(cs);
             free(c->pieces);
             free(c);
@@ -1307,7 +1303,7 @@ static int hti_start(prism_plugin *self) {
 static void hti_stop(prism_plugin *self) {
     Http *h = self->state;
     if (h) {
-
+        tls_cleanup(h->tls);
         http_security_free_keys();
         http_security_free_rate_limit();
         free(h);

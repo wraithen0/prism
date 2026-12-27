@@ -19,7 +19,7 @@ On older distributions, [build from source](#build-from-source) first.
     src/core/              registry/config/events, GGUF reader, llama2.c layout,
                            paged KV cache, kv pool, pipeline, chat templates
     src/plugins/           kernel / model / tokenizer / sampler / loop / io / cache
-    tests/                 21 test suites
+    tests/                 21 C suites and an HTTPS integration test
     tools/                 pack_model, parity_probe, model checks and benchmarks
     Makefile
 
@@ -81,6 +81,19 @@ additionally needs `strip` (binutils); `make dist` also uses GNU tar and
 `sha256sum`. The shipped binaries target Linux x86-64 with AVX2, FMA and
 the GNU OpenMP runtime. Extract the archive and run from its top directory
 so the engine can find `build/plugins`.
+The released HTTP plugin includes [mbedTLS 3.6.8](https://github.com/Mbed-TLS/mbedtls/releases/tag/mbedtls-3.6.8)
+statically ([license](LICENSE.mbedtls)); it needs no system TLS library.
+Source builds default to plaintext only. For HTTPS, install the mbedTLS
+development package (2.28 or 3.6, pthreads enabled) and run:
+
+    make -j2 all MBEDTLS_PATH=/usr
+    python3 tests/test_https.py  # uses OpenSSL for a temporary localhost certificate
+
+To reproduce the release dependency instead, use `sh tools/build_mbedtls.sh
+"$PWD/.mbedtls"` with a new prefix outside `build/`, then
+`make -j2 dist MBEDTLS_PATH="$PWD/.mbedtls"`. The helper requires Python 3,
+CMake, curl, GNU coreutils, tar and bzip2. It checks the upstream archive's
+SHA-256 before building the threaded static libraries.
 
 ## Plugin tree
 
@@ -150,7 +163,17 @@ flight.
   (comma-separated env var, preferred) or `http.api_keys`. No keys = open access.
 - **Rate limit**: per-IP token bucket (`http.rate_per_sec`, `http.rate_burst`).
 - **Limits**: `http.max_request_bytes`, recv/send timeouts, JSON depth cap.
-- **TLS**: optional, compile-time via mbedTLS (`make MBEDTLS_PATH=/usr`).
+- **TLS**: without certificate options the listener is plain HTTP. To serve
+  HTTPS (TLS 1.2 or newer), provide a PEM certificate chain, leaf first,
+  and its matching unencrypted key. Only paths are passed to Prism:
+
+      ./build/prism --io.active io.http --http.port 8443 \
+          --http.tls.cert /etc/prism/fullchain.pem --http.tls.key /etc/prism/key.pem \
+          --model.path stories15M.bin --tokenizer.active tok.bpe
+
+  Clients must trust the issuer and use a hostname covered by the certificate.
+  Invalid or incomplete settings and builds without TLS support fail before
+  listening rather than falling back to HTTP. Restart to reload the files.
 
 ## Configuration highlights
 

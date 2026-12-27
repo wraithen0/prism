@@ -1,6 +1,7 @@
 #ifndef IO_HTTP_SECURITY_H
 #define IO_HTTP_SECURITY_H
 
+#include "io_http_tls.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -26,12 +27,9 @@ void http_security_init_timeouts(int recv_timeout_ms, int send_timeout_ms);
 
 int http_security_apply_timeouts(int fd);
 
-int http_security_send_401(int sock);
-
-int http_security_send_413(int sock);
-
-int http_security_send_429(int sock);
-
-int http_security_send_500(int sock);
+int http_security_send_401(HttpSocket sock);
+int http_security_send_413(HttpSocket sock);
+int http_security_send_429(HttpSocket sock);
+int http_security_send_500(HttpSocket sock);
 
 #endif

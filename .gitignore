@@ -1,6 +1,7 @@
 # Build intermediates (the release runtime under build/ IS committed on purpose)
 *.o
 build/test_*
+build/.http-tls
 build/compare
 build/bench_kernels
 build/pack_model

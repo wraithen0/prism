@@ -8,10 +8,11 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
 
     strategy:
       matrix:
+        os: [ubuntu-24.04, ubuntu-latest]
         compiler: [gcc, clang]
 
     steps:
@@ -20,7 +21,7 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y build-essential clang libmbedtls-dev libomp-dev
+        sudo apt-get install -y build-essential clang libmbedtls-dev libomp-dev openssl
 
     - name: Build with ${{ matrix.compiler }}
       env:
@@ -28,17 +29,20 @@ jobs:
       run: make clean && make all
 
     - name: Run tests
-      run: make test
+      run: |
+        make test
+        python3 tests/test_https.py --without-tls
 
-    - name: Build with TLS support
+    - name: Build and exercise HTTPS
       env:
         CC: ${{ matrix.compiler }}
       run: |
         make clean
-        make all MBEDTLS_PATH=/usr
+        make -j2 all MBEDTLS_PATH=/usr
+        python3 tests/test_https.py
 
     - name: Run demo
-      run: make demo
+      run: make demo MBEDTLS_PATH=/usr
 
   sanitizers:
     runs-on: ubuntu-latest

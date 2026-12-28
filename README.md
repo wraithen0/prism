@@ -124,6 +124,9 @@ single-file subset of `llama` GGUF. A quantization label is not a per-tensor
 contract. F32, Q8_0 and Q4_0 matrices run directly; F16, BF16, Q4_1 and Q6_K
 are expanded once to F32, which costs additional RAM. Norms must be F32.
 An absent `output.weight` ties the classifier to the token embeddings.
+An F32 classifier with at least 1024 rows is packed to Q8_0 once at the
+first forward. The embedding table is not modified when the two are tied.
+The packed classifier is what the 15M greedy continuation was rechecked against.
 The SmolLM2 file mixes Q4_0 with three Q4_1 down projections and tied Q8_0
 embeddings. These results apply to this specific file, not every Q4_0 model.
 

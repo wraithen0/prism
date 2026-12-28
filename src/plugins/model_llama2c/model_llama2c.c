@@ -57,6 +57,7 @@ typedef struct {
     size_t kcache_bytes;
     float *kb, *vb;
     int kv_q8;
+    uint8_t *cls_q8;
     int kv_filled;
 
     float *bx, *bxn, *bqn, *bo, *bq, *bkk, *bvv, *bh1, *bh3, *bsc;
@@ -85,6 +86,8 @@ static void model_unload(void *st) {
     m->kcache = m->vcache = NULL;
     free(m->kb); free(m->vb);
     m->kb = m->vb = NULL;
+    free(m->cls_q8);
+    m->cls_q8 = NULL;
     free(m->bx); free(m->bxn); free(m->bqn); free(m->bo);
     free(m->bq); free(m->bkk); free(m->bvv); free(m->bh1); free(m->bh3); free(m->bsc);
     m->bx = m->bxn = m->bqn = m->bo = m->bq = NULL;
@@ -721,6 +724,20 @@ static void stage_attention(Model *m, int l, int pos, const float *qv, float *ou
 
 static void stage_logits(Model *m) {
     const Weights *w = &m->w;
+    if (!m->cls_q8 && w->dt[PDT_WCLS] == DT_F32 && m->vocab >= 1024 && m->dim % 32 == 0) {
+        size_t bytes = m->kern->q8_0_bytes(m->dim, m->vocab);
+        uint8_t *packed = malloc(bytes);
+        if (packed) {
+            m->kern->quantize_q8_0(packed, w->wcls, m->dim, m->vocab);
+            m->cls_q8 = packed;
+            m->host->log(m->host, PRISM_LOG_INFO,
+                         "model: packed F32 classifier to Q8_0 (%zu bytes)", bytes);
+        }
+    }
+    if (m->cls_q8) {
+        m->kern->dotv_q8_0(m->logits, m->cls_q8, m->x, m->dim, m->vocab);
+        return;
+    }
     mv(m, m->logits, w->wcls, w->dt[PDT_WCLS], m->x, m->dim, m->vocab);
 }
 

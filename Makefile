@@ -10,10 +10,10 @@ CORE_SRC := src/core/registry.c src/core/llama2c_layout.c src/core/expert_cache.
 CORE_OBJS := $(BUILD)/registry.o $(BUILD)/llama2c_layout.o $(BUILD)/expert_cache.o $(BUILD)/gguf.o $(BUILD)/pipeline.o $(BUILD)/kv_cache.o $(BUILD)/kvpool.o $(BUILD)/matmul_opt.o $(BUILD)/attention_opt.o $(BUILD)/chat_template.o
 OPT_OBJS  := $(BUILD)/attention_opt.o
 HELP_OBJS := $(BUILD)/llama2c_layout.o $(BUILD)/expert_cache.o $(BUILD)/gguf.o $(BUILD)/kv_cache.o $(BUILD)/kvpool.o $(BUILD)/matmul_opt.o $(BUILD)/attention_opt.o $(BUILD)/chat_template.o
-PLUGINS  := kernel_ref kernel_avx2 model_llama2c model_moesyn model_mla model_moe_gguf tok_byte tok_bpe tok_gguf sampler_basic loop_generate bench_generate io_cli io_http cache_response loop_batch
-TESTS    := test_core test_kernels test_avx2 test_quant test_mxfp4 test_moe test_mla test_gguf test_tokgguf test_bench test_kv test_pipeline test_http test_chat_template test_e2e test_json test_kv_cache test_kvpool test_mem_pool test_batch test_prefill
+PLUGINS  := kernel_ref kernel_sse2 kernel_avx2 kernel_avx512 model_llama2c model_moesyn model_mla model_moe_gguf tok_byte tok_bpe tok_gguf sampler_basic loop_generate bench_generate io_cli io_http cache_response loop_batch
+TESTS    := test_core test_kernels test_avx2 test_simd test_quant test_mxfp4 test_moe test_mla test_gguf test_safetensors test_tokgguf test_bench test_kv test_pipeline test_http test_chat_template test_e2e test_json test_kv_cache test_kvpool test_mem_pool test_batch test_prefill
 
-VERSION := 0.1.3
+VERSION := 0.1.4
 ARCHIVE := prism-v$(VERSION)-linux-x86_64
 RUNTIME := $(BUILD)/prism $(BUILD)/pack_model $(foreach p,$(PLUGINS),$(PLUGDIR)/libprism_$(p).so)
 
@@ -65,6 +65,11 @@ $(PLUGDIR)/libprism_$(1).so: $$(wildcard src/plugins/$(1)/*.c) $(HELP_OBJS) incl
 endef
 $(foreach p,$(PLUGINS),$(eval $(call PLUGIN_RULE,$(p))))
 
+$(BUILD)/prism_json.o: src/core/prism_json.h
+$(PLUGDIR)/libprism_io_http.so $(PLUGDIR)/libprism_model_llama2c.so: $(BUILD)/prism_json.o
+$(PLUGDIR)/libprism_model_llama2c.so: src/plugins/model_llama2c/dense.h
+$(PLUGDIR)/libprism_kernel_sse2.so $(PLUGDIR)/libprism_kernel_avx512.so: src/plugins/kernel_simd.h
+
 # Switching between plaintext and TLS builds must not reuse the other plugin.
 $(PLUGDIR)/libprism_io_http.so: $(wildcard src/plugins/io_http/*.h) $(BUILD)/.http-tls
 .PHONY: FORCE
@@ -83,9 +88,9 @@ $(BUILD)/$(1): tests/$(1).c $(CORE_OBJS) include/prism/prism.h
 endef
 $(foreach t,$(TESTS_GENERIC),$(eval $(call TEST_RULE,$(t))))
 
-$(BUILD)/test_json: tests/test_json.c src/plugins/io_http/io_http_json.c $(CORE_OBJS) include/prism/prism.h
+$(BUILD)/test_json: tests/test_json.c $(BUILD)/prism_json.o $(CORE_OBJS) include/prism/prism.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) -Isrc/plugins/io_http $(filter %.c %.o,$^) -o $@ $(LDLIBS)
+	$(CC) $(CFLAGS) $(filter %.c %.o,$^) -o $@ $(LDLIBS)
 
 tests: $(foreach t,$(TESTS),$(BUILD)/$(t))
 

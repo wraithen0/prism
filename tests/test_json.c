@@ -1,4 +1,4 @@
-#include "../src/plugins/io_http/io_http_json.h"
+#include "../src/core/prism_json.h"
 
 #include <assert.h>
 #include <stdio.h>

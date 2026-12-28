@@ -15,13 +15,20 @@ static int g_threads = 1;
 
 static void dotv_f32(float *out, const float *w, const float *x, int n, int d) {
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(g_threads) if ((long long)n * d >= OMP_MIN_WORK)
+    /* Small teams amortize the barrier on 256 KiB projections; larger teams need more work. */
+    const int min_work = g_threads <= 4 ? (1 << 16) : OMP_MIN_WORK;
+#pragma omp parallel for schedule(static) num_threads(g_threads) if ((long long)n * d >= min_work)
 #endif
     for (int j = 0; j < d; j++) {
         const float *row = w + (size_t)j * n;
+        /* Stream both cache lines per iteration, staying inside the mapped weights. */
+        enum { ahead = 384 };
+        const float *prefetch = (size_t)(d - j - 1) * n >= ahead ? row + ahead : row;
         __m256 acc0 = _mm256_setzero_ps(), acc1 = acc0, acc2 = acc0, acc3 = acc0;
         int i = 0;
         for (; i + 32 <= n; i += 32) {
+            _mm_prefetch((const char *)(prefetch + i), _MM_HINT_T0);
+            _mm_prefetch((const char *)(prefetch + i + 16), _MM_HINT_T0);
             acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i),      _mm256_loadu_ps(x + i),      acc0);
             acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i + 8),  _mm256_loadu_ps(x + i + 8),  acc1);
             acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i + 16), _mm256_loadu_ps(x + i + 16), acc2);
@@ -49,10 +56,10 @@ static void dotv_f32(float *out, const float *w, const float *x, int n, int d) {
 
 /* Keep the normal block-scale path inline without requiring F16C on AVX2 hosts. */
 static inline float h2f(uint16_t h) {
-    unsigned e = h & 0x7c00u;
-    if (e == 0 || e == 0x7c00u) return prism_f16_to_f32(h);
+    unsigned magnitude = h & 0x7fffu;
+    if (magnitude - 0x0400u >= 0x7c00u - 0x0400u) return prism_f16_to_f32(h);
     uint32_t bits = ((uint32_t)(h & 0x8000u) << 16) |
-                    (((uint32_t)(h & 0x7fffu) << 13) + (112u << 23));
+                    ((magnitude << 13) + (112u << 23));
     return _mm_cvtss_f32(_mm_castsi128_ps(_mm_cvtsi32_si128((int)bits)));
 }
 
@@ -67,19 +74,13 @@ static void dotv_q8_0(float *out, const void *w, const float *x, int n, int d) {
         __m256 acc = _mm256_setzero_ps();
         for (int b = 0; b < n; b += 32) {
             float s = h2f(row[0] | (row[1] << 8));
-            const int8_t *q = (const int8_t *)(row + 2);
-            const float *xb = x + b;
-
-            __m128i qi0 = _mm_loadu_si128((const __m128i *)(q));
-            __m128i qi1 = _mm_loadu_si128((const __m128i *)(q + 16));
-            __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qi0));
-            __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(qi0, 8)));
-            __m256 f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qi1));
-            __m256 f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(qi1, 8)));
-            __m256 blk = _mm256_fmadd_ps(f0, _mm256_loadu_ps(xb),
-                            _mm256_fmadd_ps(f1, _mm256_loadu_ps(xb + 8),
-                            _mm256_fmadd_ps(f2, _mm256_loadu_ps(xb + 16),
-                            _mm256_fmadd_ps(f3, _mm256_loadu_ps(xb + 24), _mm256_setzero_ps()))));
+            /* Widen eight signed bytes directly from memory, in the original FMA order. */
+            __m256 blk = _mm256_setzero_ps();
+            for (int i = 24; i >= 0; i -= 8) {
+                __m128i q = _mm_loadl_epi64((const __m128i *)(row + 2 + i));
+                __m256 f = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
+                blk = _mm256_fmadd_ps(f, _mm256_loadu_ps(x + b + i), blk);
+            }
             acc = _mm256_fmadd_ps(_mm256_set1_ps(s), blk, acc);
             row += 34;
         }
@@ -277,6 +278,8 @@ static size_t q4_0_bytes(int n, int d) { return (size_t)(n / 32) * 18 * d; }
 
 static prism_host *g_host;
 
+/* Discovery and startup also run on SSE2-only hosts. */
+__attribute__((target("no-avx,no-avx2,no-fma")))
 static int kern_init(prism_plugin *self, prism_host *host) {
     (void)self;
     g_host = host;
@@ -285,6 +288,7 @@ static int kern_init(prism_plugin *self, prism_host *host) {
 
 static prism_kernels K;
 
+__attribute__((target("no-avx,no-avx2,no-fma")))
 static int kern_start(prism_plugin *self) {
     (void)self;
     prism_host *h = g_host;
@@ -322,6 +326,7 @@ static int kern_start(prism_plugin *self) {
     return h->provide(h, "kernel.avx2", &K, self);
 }
 
+__attribute__((target("no-avx,no-avx2,no-fma")))
 const prism_plugin *prism_plugin__kernel_avx2(void) {
     static prism_plugin p = {
         .abi = PRISM_ABI, .name = "kernel.avx2", .version = "0.1.0",

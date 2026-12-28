@@ -234,7 +234,9 @@ int prism_pack_quantize_q8(prism_host *h, const char *in_path, const char *out_p
 
 #define PRISM_GGUF_MAGIC 0x46554747u
 enum { PRISM_GGUF_T_F32 = 0, PRISM_GGUF_T_F16 = 1, PRISM_GGUF_T_Q4_0 = 2,
-       PRISM_GGUF_T_Q4_1 = 3, PRISM_GGUF_T_Q8_0 = 8, PRISM_GGUF_T_Q6_K = 14,
+       PRISM_GGUF_T_Q4_1 = 3, PRISM_GGUF_T_Q5_0 = 6, PRISM_GGUF_T_Q5_1 = 7,
+       PRISM_GGUF_T_Q8_0 = 8, PRISM_GGUF_T_Q4_K = 12, PRISM_GGUF_T_Q5_K = 13,
+       PRISM_GGUF_T_Q6_K = 14,
        PRISM_GGUF_T_BF16 = 30 };
 
 typedef struct prism_gguf prism_gguf;
@@ -259,6 +261,7 @@ typedef struct {
 /* 0 on success, 1 for an absent tensor, -1 for invalid storage, -2 for unknown dtype. */
 int prism_gguf_tensor_get(prism_gguf *g, const char *name, prism_gguf_tensor_info *out);
 int prism_gguf_tensor_count(const prism_gguf *g);
+long long prism_gguf_tensor_bytes(int type, long long nelem);
 
 int prism_gguf_tensor(prism_gguf *g, const char *name, const void **data,
                       int *type, long long *ne0, long long *ne1);

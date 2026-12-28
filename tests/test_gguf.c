@@ -14,7 +14,7 @@ static float frand(void) {
 }
 
 #define DIM 64
-#define HID 128
+#define HID 256
 #define NL 2
 #define NH 8
 #define NKV 4
@@ -115,10 +115,11 @@ static int write_gguf(const char *path, const char *arch, float rope_base, uint3
     return 0;
 }
 
-static prism_runtime *boot_model(const char *path, int avx2) {
+static prism_runtime *boot_model(const char *path, int backend) {
+    static char *names[] = {"kernel.ref", "kernel.avx2", "kernel.sse2", "kernel.avx512"};
     char *argv[] = {"test_gguf_weights", "--boot.plugins",
-                    avx2 ? "kernel.avx2,model.llama2c" : "kernel.ref,model.llama2c",
-                    "--kernels.active", avx2 ? "kernel.avx2" : "kernel.ref",
+                    "kernel.ref,kernel.avx2,kernel.sse2,kernel.avx512,model.llama2c",
+                    "--kernels.active", names[backend],
                     "--model.path", (char *)path, "--log.level", "warn", NULL};
     return prism_boot(9, argv);
 }
@@ -137,6 +138,63 @@ static void last_logits(const char *path, int avx2, int shared, float out[VOCAB]
     }
     memcpy(out, logits, VOCAB * sizeof(float));
     prism_shutdown(rt);
+}
+
+static void check_packed_down(const char *path, tent_t *down) {
+    const int types[] = {6, 7, 12, 13};
+    const int bytes[] = {22, 24, 144, 176};
+    uint8_t packed[DIM * HID / 32 * 24];
+    float fp[DIM][HID], expected[VOCAB], actual[VOCAB];
+    for (int t = 0; t < 4; t++) {
+        int width = t < 2 ? 32 : 256;
+        size_t len = sizeof(fp) / sizeof(float) / width * bytes[t];
+        assert(prism_gguf_tensor_bytes(types[t], DIM * HID) == (long long)len);
+        assert(prism_gguf_tensor_bytes(types[t], width - 1) == -1);
+        memset(packed, 0, len);
+        for (int r = 0; r < DIM; r++) {
+            for (int j = 0; j < HID; j++) {
+                uint8_t *p = packed + (r * HID + j) / width * bytes[t];
+                int q = (j * 11 + r * 3) % (t == 2 ? 16 : 32);
+                if (t < 2) {
+                    p[1] = 0x1c; /* 1/256 */
+                    if (t) p[3] = 0xa8; /* -1/32 */
+                    p[2 + t * 2 + j % 32 / 8] |= (q >> 4) << (j % 8);
+                    p[6 + t * 2 + j % 16] |= (q & 15) << (j % 32 / 16 * 4);
+                    fp[r][j] = (q - (t ? 8 : 16)) / 256.f;
+                } else {
+                    int g = j / 32, sc = 5 + g * 8, min = 63 - g * 7;
+                    p[1] = 0x04; /* 1/16384 */
+                    p[3] = 0x10; /* 1/2048 */
+                    if (g < 4) {
+                        p[4 + g] = sc;
+                        p[8 + g] = min;
+                    } else {
+                        p[g] |= (sc >> 4) << 6;
+                        p[g + 4] |= (min >> 4) << 6;
+                        p[g + 8] = (sc & 15) | ((min & 15) << 4);
+                    }
+                    if (t == 3) p[16 + j % 32] |= (q >> 4) << g;
+                    p[(t == 3 ? 48 : 16) + j / 64 * 32 + j % 32] |= (q & 15) << (g % 2 * 4);
+                    fp[r][j] = sc * q / 16384.f - min / 2048.f;
+                }
+            }
+        }
+        down->type = 0; down->bytes = sizeof(fp); down->data = fp;
+        assert(write_gguf(path, "llama", 100000.f, NH) == 0);
+        last_logits(path, 0, 1, expected);
+        down->type = types[t]; down->bytes = len; down->data = packed;
+        assert(write_gguf(path, "llama", 100000.f, NH) == 0);
+        last_logits(path, 0, 1, actual);
+        for (int i = 0; i < VOCAB; i++) assert(fabsf(actual[i] - expected[i]) < 1e-6f);
+        if (t >= 2) {
+            for (int k = 1; k <= 3; k++) {
+                if (k == 1 && !(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))) continue;
+                if (k == 3 && !__builtin_cpu_supports("avx512f")) continue;
+                last_logits(path, k, 1, actual);
+                for (int i = 0; i < VOCAB; i++) assert(fabsf(actual[i] - expected[i]) < 1e-4f);
+            }
+        }
+    }
 }
 
 static void check_mixed_gguf(const char *path, const void *emb_q8) {
@@ -165,6 +223,8 @@ static void check_mixed_gguf(const char *path, const void *emb_q8) {
     token->data = emb_q8;
     token->bytes = (size_t)VOCAB * (DIM / 32) * 34;
     g_nt--; /* Omitting the output is the only way to request tied embeddings. */
+    check_packed_down(path, down);
+    *down = orig_down;
     down->data = fp32;
     assert(write_gguf(path, "llama", 9.0f, NH) == 0);
     last_logits(path, 0, 1, shorter_rope);
@@ -232,7 +292,7 @@ static void check_mixed_gguf(const char *path, const void *emb_q8) {
     *down = orig_down;
 
     g_nt++;
-    output->type = 12; /* GGML Q4_K is not supported, and must never imply tied weights. */
+    output->type = 12; /* Q4_K cannot represent a 64-column row, even with enough total bytes. */
     assert(write_gguf(path, "llama", 100000.0f, NH) == 0);
     assert(!boot_model(path, 0));
     output->type = 34; /* GGML TQ1_0, not BF16. */

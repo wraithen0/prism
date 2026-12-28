@@ -31,6 +31,8 @@ static const char *detect_format(const char *path) {
     case (int32_t)0x314D4C41u: return "mla";
     default: break;
     }
+    const char *ext = strrchr(path, '.');
+    if (ext && !strcmp(ext, ".safetensors")) return "safetensors";
     if (n < 7) return NULL;
     int dim = hdr[0], hidden = hdr[1], nl = hdr[2], nh = hdr[3], nkv = hdr[4], vocab = hdr[5], seq = hdr[6];
     if (dim > 0 && hidden > 0 && nl > 0 && nh > 0 && nkv > 0 && vocab > 0 && seq > 0 &&
@@ -57,8 +59,7 @@ int prism_pipeline_prepare(prism_host *h, prism_config *pc) {
     if (!fmt) {
 
         if (h) h->log(h, PRISM_LOG_ERROR, "pipeline: %s: unrecognized checkpoint format", load);
-        else fprintf(stderr, "prism: pipeline: %s: unrecognized checkpoint format "
-                             "(not llama2c/prism-pack/gguf/moesyn/mla)\n", load);
+        else fprintf(stderr, "prism: pipeline: %s: unrecognized checkpoint format\n", load);
         return -1;
     }
 
@@ -83,8 +84,9 @@ int prism_pipeline_prepare(prism_host *h, prism_config *pc) {
 
     if (!prism_cfg_get(pc, "tokenizer.active", NULL)) {
         const char *tk = prism_cfg_get(pc, "pipeline.tokenizer", NULL);
-        prism_cfg_set(pc, "tokenizer.active",
-                      tk ? tk : (strcmp(fmt, "gguf") == 0 ? "tok.gguf" : "tok.byte"));
+        if (!tk) tk = !strcmp(fmt, "gguf") ? "tok.gguf" :
+                      !strcmp(fmt, "safetensors") ? "tok.bpe" : "tok.byte";
+        prism_cfg_set(pc, "tokenizer.active", tk);
     }
     if (!prism_cfg_get(pc, "kernels.active", NULL)) {
         const char *k = prism_cfg_get(pc, "pipeline.kernels", NULL);
@@ -99,8 +101,10 @@ int prism_pipeline_prepare(prism_host *h, prism_config *pc) {
     char boots[512];
     const char *tok = prism_cfg_get(pc, "tokenizer.active", "tok.byte");
     const char *kern = prism_cfg_get(pc, "kernels.active", "kernel.ref");
-    snprintf(boots, sizeof boots, "kernel.ref%s,%s,%s,%s,sampler.basic,loop.generate,bench.generate",
-             strcmp(kern, "kernel.avx2") == 0 ? ",kernel.avx2" : "",
+    const char *extra = !strcmp(kern, "kernel.avx2") || !strcmp(kern, "kernel.sse2") ||
+                        !strcmp(kern, "kernel.avx512") ? kern : "";
+    snprintf(boots, sizeof boots, "kernel.ref%s%s,%s,%s,%s,sampler.basic,loop.generate,bench.generate",
+             *extra ? "," : "", extra,
              model_plugin, tok, strcmp(mode, "chat") == 0 ? ",io.cli" : "");
     prism_cfg_set(pc, "boot.plugins", boots);
 

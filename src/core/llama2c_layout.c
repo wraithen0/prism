@@ -171,11 +171,15 @@ int prism_llama2c_scan(prism_host *h, const char *path, prism_llama2c_info *out)
         { base + freq, base + freq + wcls },
         { base,        base + wcls },
     };
-    int hi = 1;
-    int match_f = -1, match_s = -1, nmatch = 0;
-    for (int fi = 0; fi <= hi; fi++)
-        for (int si = 0; si < 2; si++)
-            if (cand[fi][si] == remain) { match_f = fi; match_s = si; nmatch++; }
+    int has_freq = 0, nmatch = 0;
+    for (int fi = 0; fi < 2; fi++)
+        for (int si = 0; si < 2; si++) {
+            if (cand[fi][si] != remain || (version >= 1 && shared != !si)) continue;
+            if (nmatch++ == 0) {
+                has_freq = fi == 0;
+                shared = !si;
+            }
+        }
     if (nmatch == 0) {
         char msg[160];
         snprintf(msg, sizeof msg, "size %lld floats matches no known layout (expected %lld or %lld)",
@@ -185,16 +189,13 @@ int prism_llama2c_scan(prism_host *h, const char *path, prism_llama2c_info *out)
     }
     if (nmatch > 1) {
         if (h) h->log(h, PRISM_LOG_WARN, "model: %s: ambiguous layout, using freq_cis variant", path);
-        match_f = 0;
     }
-
-    if (version < 1) shared = !match_s;
 
     out->version = version;
     out->dim = dim; out->hidden_dim = hidden; out->n_layers = nl;
     out->n_heads = nh; out->n_kv_heads = nkv; out->vocab_size = vocab; out->seq_len = seq;
     out->shared_classifier = shared;
-    out->has_freq_cis = match_f;
+    out->has_freq_cis = has_freq;
     out->data_offset = data_off;
     out->n_weight_floats = remain;
     return 0;
@@ -275,6 +276,8 @@ int prism_pack_quantize_q8(prism_host *h, const char *in_path, const char *out_p
     uint8_t *rowbuf = NULL;
     size_t rowbuf_cap = 0;
     for (int i = 0; i < nt; i++) {
+        if (li.has_freq_cis && !strcmp(t[i].name, "wcls"))
+            src += (long long)li.seq_len * (li.dim / li.n_heads);
         int32_t dtype = (t[i].q8_ok && prism_q8_row_bytes(t[i].n)) ? 1 : 0;
         fwrite(&dtype, 4, 1, o);
         total_floats += t[i].nelem;

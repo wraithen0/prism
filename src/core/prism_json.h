@@ -1,5 +1,5 @@
-#ifndef IO_HTTP_JSON_H
-#define IO_HTTP_JSON_H
+#ifndef PRISM_JSON_H
+#define PRISM_JSON_H
 
 #include <stddef.h>
 

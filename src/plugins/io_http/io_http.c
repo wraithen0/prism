@@ -2,7 +2,7 @@
 #include "prism/prism.h"
 
 #include "chat_template.h"
-#include "io_http_json.h"
+#include "prism_json.h"
 #include "../cache_response/cache_response.h"
 #include "io_http_security.h"
 #include "io_http_sse.h"

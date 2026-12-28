@@ -261,7 +261,11 @@ static int ten_block(int type, int *block, int *bytes) {
     case PRISM_GGUF_T_BF16: *bytes = 2; return 0;
     case PRISM_GGUF_T_Q4_0: *block = 32; *bytes = 18; return 0;
     case PRISM_GGUF_T_Q4_1: *block = 32; *bytes = 20; return 0;
+    case PRISM_GGUF_T_Q5_0: *block = 32; *bytes = 22; return 0;
+    case PRISM_GGUF_T_Q5_1: *block = 32; *bytes = 24; return 0;
     case PRISM_GGUF_T_Q8_0: *block = 32; *bytes = 34; return 0;
+    case PRISM_GGUF_T_Q4_K: *block = 256; *bytes = 144; return 0;
+    case PRISM_GGUF_T_Q5_K: *block = 256; *bytes = 176; return 0;
     case PRISM_GGUF_T_Q6_K: *block = 256; *bytes = 210; return 0;
     default: return -1;
     }

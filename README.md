@@ -7,8 +7,8 @@
 LLM inference engine in C99 where *everything is a plugin*: kernels, model
 architectures, tokenizers, samplers, the generation loop and the frontend.
 
-This repo ships the source plus a **prebuilt optimized Linux x86-64 (AVX2)
-runtime** under `build/`. It needs FMA, glibc 2.38 or newer and `libgomp`.
+This repo ships the source plus a **prebuilt Linux x86-64 runtime**
+under `build/`. It needs glibc 2.38 or newer and `libgomp`.
 On older distributions, [build from source](#build-from-source) first.
 
 ## Layout
@@ -19,7 +19,7 @@ On older distributions, [build from source](#build-from-source) first.
     src/core/              registry/config/events, GGUF reader, llama2.c layout,
                            paged KV cache, kv pool, pipeline, chat templates
     src/plugins/           kernel / model / tokenizer / sampler / loop / io / cache
-    tests/                 21 C suites and an HTTPS integration test
+    tests/                 23 C suites and an HTTPS integration test
     tools/                 pack_model, parity_probe, model checks and benchmarks
     Makefile
 
@@ -78,8 +78,8 @@ and failure diagnostics. No model or tokenizer files are bundled.
 
 Requires gcc or clang, GNU make, OpenMP, and Linux (mmap/dlopen). `make release`
 additionally needs `strip` (binutils); `make dist` also uses GNU tar and
-`sha256sum`. The shipped binaries target Linux x86-64 with AVX2, FMA and
-the GNU OpenMP runtime. Extract the archive and run from its top directory
+`sha256sum`. The shipped binaries target Linux x86-64 with the GNU OpenMP
+runtime. Extract the archive and run from its top directory
 so the engine can find `build/plugins`.
 The released HTTP plugin includes [mbedTLS 3.6.8](https://github.com/Mbed-TLS/mbedtls/releases/tag/mbedtls-3.6.8)
 statically ([license](LICENSE.mbedtls)); it needs no system TLS library.
@@ -101,13 +101,19 @@ Composition is by configuration, not recompilation — `kernels.active`,
 `model.active`, `tokenizer.active`, `sampler.active`, `loop.active`,
 `io.active` select the implementation; `boot.plugins` selects the tree itself.
 
-- **kernels** — `kernel.ref` (correctness oracle), `kernel.avx2` (SIMD)
-- **models** — `model.llama2c` (llama2.c / prism-pack / llama GGUF),
+- **kernels** — `kernel.ref` (default), `kernel.sse2`, `kernel.avx2`, `kernel.avx512`
+- **models** — `model.llama2c` (llama2.c / prism-pack / llama GGUF / Llama Safetensors),
   `model.moe.gguf` (experimental MoE), `model.moesyn`, `model.mla` (reference)
 - **tokenizers** — `tok.byte`, `tok.bpe` (llama2.c `tokenizer.bin`), `tok.gguf`
 - **sampler** — `sampler.basic` (greedy / temperature / top-k / top-p)
 - **loops** — `loop.generate`, `loop.batch` (synchronous reference), `bench.generate`
 - **io** — `io.cli`, `io.http`; **cache** — `cache.response`
+
+Select a kernel with `--kernels.active` or `pipeline.kernels`. SSE2 and
+AVX-512F accelerate F32 dots and F32, Q8_0 and Q4_0 matrix-vector products;
+they use `kernel.ref` for other operations. Include `kernel.ref` when setting
+`--boot.plugins` manually. AVX2 requires FMA. Explicitly selecting an unsupported
+ISA fails at startup. Use `kernel.sse2` on x86-64 hosts without AVX2.
 
 ## Supported model formats
 
@@ -119,21 +125,42 @@ Composition is by configuration, not recompilation — `kernels.active`,
 | SmolLM2-135M-Instruct Q4_0 (91,893,088 bytes) | Dense `llama` GGUF, embedded GPT-2 BPE, GQA | Raw completion and ChatML `Billing.` on AVX2 default, AVX2 `--generate.prefill_batch 1 --cache.kv.enabled 0`, and `kernel.ref` |
 | Unsupported architecture, dtype, malformed dimensions or truncated tensors | `model.llama2c` | Diagnostic and nonzero exit before inference |
 
-The dense loader supports legacy and v1 llama2.c, Prism-pack Q8_0 and a
-single-file subset of `llama` GGUF. A quantization label is not a per-tensor
-contract. F32, Q8_0 and Q4_0 matrices run directly; F16, BF16, Q4_1 and Q6_K
-are expanded once to F32, which costs additional RAM. Norms must be F32.
+The dense loader supports legacy and v1 llama2.c, Prism-pack Q8_0, single-file
+`llama` GGUF and the Llama Safetensors subset below. In GGUF, a quantization
+label is not a per-tensor contract. F32, Q8_0 and Q4_0 matrices run directly;
+Q4_K and Q5_K stay packed (144 and 176 bytes per 256 weights). Dense
+matvecs unpack in registers; embedding lookups decode just the selected row.
+F16, BF16, Q4_1, Q5_0, Q5_1 and Q6_K expand once to F32. GGUF norms must be F32.
 An absent `output.weight` ties the classifier to the token embeddings.
-An F32 classifier with at least 1024 rows is packed to Q8_0 once at the
-first forward. The embedding table is not modified when the two are tied.
+An F32 classifier with at least 1024 rows and a width divisible by 32 is
+packed to Q8_0 at first forward. Tied embeddings are not modified.
 The packed classifier is what the 15M greedy continuation was rechecked against.
 The SmolLM2 file mixes Q4_0 with three Q4_1 down projections and tied Q8_0
 embeddings. These results apply to this specific file, not every Q4_0 model.
 
-Unsupported in the dense loader: other architectures (e.g. `qwen3`), Q4_K
-and Q5_K matrices, split files, expert layers, sliding-window attention,
+Unsupported in the dense loader: other architectures (e.g. `qwen3`),
+split files, expert layers, sliding-window attention,
 scaled or partial RoPE and extra model tensors. The experimental MoE plugin
 is separate and is not covered by this compatibility matrix.
+
+### Hugging Face Llama Safetensors
+
+Place `model.safetensors` and its `config.json` in the same directory.
+Use a matching external llama2.c `tokenizer.bin`, not `tokenizer.json`.
+For a 32,000-token vocabulary with BOS 1 and EOS 2:
+
+    ./build/prism --model.path models/model.safetensors --kernels.active kernel.sse2 \
+        --tokenizer.active tok.bpe --tokenizer.path models/tokenizer.bin \
+        --sampler.temperature 0 --generate.max_new 32 "Once upon a time"
+
+Set `--tokenizer.vocab`, `--tokenizer.bos` and `--tokenizer.eos` for other
+compatible vocabularies. Pipeline mode defaults to `tok.bpe` for `.safetensors`.
+Supported: single-file, bias-free `model_type: llama` with SiLU, standard
+RoPE, MHA or GQA, and F32, F16 or BF16 tensors. Set `tie_word_embeddings`
+to true for an omitted `lm_head.weight`; otherwise supply the head. Half
+weights expand to F32 and Q/K rows are reordered at load. Safetensors and
+GGUF use per-token prefill. Shards, adapters and quantized Safetensors are
+not supported.
 
 ## HTTP API (OpenAI-compatible)
 
@@ -212,8 +239,8 @@ full generation calls from decode-only comparisons with llama.cpp.
     PRISM_TEST_MODELS=models make test  # include 110M prefix-cache parity
     python3 tools/check_models.py models  # also fetch and test SmolLM2
 
-21 suites: registry/config/events, kernel parity (ref vs AVX2), quantization /
-MXFP4, MoE and MLA reference backends, GGUF reader, tokenizers, benchmark
+23 suites: registry/config/events, kernel parity (SSE2, AVX2, AVX-512F), quantization /
+MXFP4, MoE and MLA reference backends, GGUF and Safetensors readers, tokenizers, benchmark
 harness, HTTP over real sockets (concurrency, keep-alive, cache, auth, rate
 limit, streaming, stop), chat templates, pipeline, KV cache, kvpool, batched
 prefill bit-exactness.

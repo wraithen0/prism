@@ -90,7 +90,8 @@ int prism_pipeline_prepare(prism_host *h, prism_config *pc) {
     }
     if (!prism_cfg_get(pc, "kernels.active", NULL)) {
         const char *k = prism_cfg_get(pc, "pipeline.kernels", NULL);
-        prism_cfg_set(pc, "kernels.active", k ? k : "kernel.ref");
+        if (!k) k = !strcmp(model_plugin, "model.llama2c") ? "kernel.auto" : "kernel.ref";
+        prism_cfg_set(pc, "kernels.active", k);
     }
     if (!prism_cfg_get(pc, "model.kv_q8", NULL)) {
         const char *kv = prism_cfg_get(pc, "pipeline.kv_q8", NULL);
@@ -101,8 +102,10 @@ int prism_pipeline_prepare(prism_host *h, prism_config *pc) {
     char boots[512];
     const char *tok = prism_cfg_get(pc, "tokenizer.active", "tok.byte");
     const char *kern = prism_cfg_get(pc, "kernels.active", "kernel.ref");
-    const char *extra = !strcmp(kern, "kernel.avx2") || !strcmp(kern, "kernel.sse2") ||
-                        !strcmp(kern, "kernel.avx512") ? kern : "";
+    const char *extra = "";
+    if (!strcmp(kern, "kernel.auto")) extra = "kernel.sse2,kernel.avx2,kernel.avx512";
+    else if (!strcmp(kern, "kernel.avx512")) extra = "kernel.avx2,kernel.avx512";
+    else if (!strcmp(kern, "kernel.avx2") || !strcmp(kern, "kernel.sse2")) extra = kern;
     snprintf(boots, sizeof boots, "kernel.ref%s%s,%s,%s,%s,sampler.basic,loop.generate,bench.generate",
              *extra ? "," : "", extra,
              model_plugin, tok, strcmp(mode, "chat") == 0 ? ",io.cli" : "");

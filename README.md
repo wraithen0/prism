@@ -101,7 +101,7 @@ Composition is by configuration, not recompilation — `kernels.active`,
 `model.active`, `tokenizer.active`, `sampler.active`, `loop.active`,
 `io.active` select the implementation; `boot.plugins` selects the tree itself.
 
-- **kernels** — `kernel.ref` (default), `kernel.sse2`, `kernel.avx2`, `kernel.avx512`
+- **kernels** — `kernel.auto` (dense default), `kernel.ref`, `kernel.sse2`, `kernel.avx2`, `kernel.avx512`
 - **models** — `model.llama2c` (llama2.c / prism-pack / llama GGUF / Llama Safetensors),
   `model.moe.gguf` (experimental MoE), `model.moesyn`, `model.mla` (reference)
 - **tokenizers** — `tok.byte`, `tok.bpe` (llama2.c `tokenizer.bin`), `tok.gguf`
@@ -109,11 +109,20 @@ Composition is by configuration, not recompilation — `kernels.active`,
 - **loops** — `loop.generate`, `loop.batch` (synchronous reference), `bench.generate`
 - **io** — `io.cli`, `io.http`; **cache** — `cache.response`
 
-Select a kernel with `--kernels.active` or `pipeline.kernels`. SSE2 and
-AVX-512F accelerate F32 dots and F32, Q8_0 and Q4_0 matrix-vector products;
-they use `kernel.ref` for other operations. Include `kernel.ref` when setting
-`--boot.plugins` manually. AVX2 requires FMA. Explicitly selecting an unsupported
-ISA fails at startup. Use `kernel.sse2` on x86-64 hosts without AVX2.
+Select a kernel with `--kernels.active` or `pipeline.kernels`. For `model.llama2c`,
+`kernel.auto` chooses among loaded, CPU-supported plugins per matrix. If both
+AVX2/FMA and AVX-512F are available without VNNI, it uses AVX2 for Q8_0,
+multi-thread Q4_0 and multi-thread Q4_K. It uses AVX-512 for single-thread
+Q4_0 and Q4_K, and for Q5_K. Other models default to `kernel.ref`.
+Explicitly selecting an unsupported ISA fails at startup.
+
+On AVX-512BW/VNNI CPUs, `kernel.auto` and `kernel.avx512` use integer dot
+products for Q4_0, Q8_0, Q4_K and Q5_K, with two signed byte planes per activation.
+This rounds activations and can change logits and generated tokens. Set
+`--kernels.vnni 0` for floating-point activation math. When specifying
+`--boot.plugins` manually, include `kernel.ref` for SSE2 and AVX-512 and
+load `kernel.avx2` for AVX2 helpers on AVX-512. `kernel.auto` is a policy,
+not a plugin filename. The startup log shows the selected matrix kernels.
 
 ## Supported model formats
 
@@ -137,6 +146,11 @@ packed to Q8_0 at first forward. Tied embeddings are not modified.
 The packed classifier is what the 15M greedy continuation was rechecked against.
 The SmolLM2 file mixes Q4_0 with three Q4_1 down projections and tied Q8_0
 embeddings. These results apply to this specific file, not every Q4_0 model.
+
+On AVX2/FMA or newer CPUs, dense GGUF prefill processes consecutive prompt
+tokens together, including mixed quantization and grouped-query attention.
+`--generate.prefill_batch 8` is the default. Use `1` for token-by-token
+prefill. Both paths support F32 and Q8_0 KV caches.
 
 Unsupported in the dense loader: other architectures (e.g. `qwen3`),
 split files, expert layers, sliding-window attention,
@@ -227,7 +241,7 @@ Defaults live in `cfg_defaults` (`src/core/registry.c`); override via
 [Measurements and reproduction instructions](benchmarks/README.md) separate
 full generation calls from decode-only comparisons with llama.cpp.
 
-- Use `--kernels.active kernel.avx2`.
+- Leave dense kernels on `kernel.auto` unless comparing specific backends.
 - Small matvecs run single-threaded automatically; on a shared/busy machine
   `--kernels.threads 2..4` often beats all-cores for small models.
 - `--model.kv_q8 1` gives a 4x smaller attention state at a small speed cost.

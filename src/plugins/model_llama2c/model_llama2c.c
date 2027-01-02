@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "dense.h"
+#include "vnni.h"
 
 #include <fcntl.h>
 #include <float.h>
@@ -40,6 +41,9 @@ static void model_unload(void *st) {
     m->kb = m->vb = NULL;
     free(m->cls_q8);
     m->cls_q8 = NULL;
+    free(m->k_input);
+    m->k_input = NULL;
+    m->input_blocks = 0;
     free(m->bx); free(m->bxn); free(m->bqn); free(m->bo);
     free(m->bq); free(m->bkk); free(m->bvv); free(m->bh1); free(m->bh3); free(m->bsc);
     m->bx = m->bxn = m->bqn = m->bo = m->bq = NULL;
@@ -653,19 +657,47 @@ static void model_reset(void *st) {
     m->kv_filled = 0;
 }
 
-static void mv(Model *m, float *out, const float *w, int dt, const float *x, int n, int d) {
-    if (dt == DT_Q8) m->kern->dotv_q8_0(out, w, x, n, d);
-    else if (dt == DT_Q4) m->kern->dotv_q4_0(out, w, x, n, d);
-    else if (dt == DT_Q4_K || dt == DT_Q5_K) {
-        int five = dt == DT_Q5_K;
-        size_t stride = k_stride(n, five);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(m->kern->threads) if (m->kern->threads > 1 && (long long)n * d >= (1 << 19))
-#endif
-        for (int j = 0; j < d; j++)
-            out[j] = m->dot_k((const uint8_t *)w + (size_t)j * stride, x, n, five);
+/* One packed input per distinct activation, shared across Q/K/V and gate/up. */
+typedef struct {
+    const float *x;
+    const KBlock *packed;
+} Input;
+
+static void project(Model *m, float *out, const void *w, int dt, Input *input, int n, int d, int nt) {
+    const float *x = input->x;
+    const prism_kernels *k = m->kern;
+    size_t blocks = ((size_t)n + 255) / 256;
+    if (dt != DT_F32 && m->k_input && !input->packed) {
+        int t = 0;
+        while (t < nt && pack_k_input(m->k_input + t * blocks, x + (size_t)t * n, n)) t++;
+        if (t == nt) input->packed = m->k_input;
     }
-    else m->kern->dotv_f32(out, w, x, n, d);
+    const KBlock *packed = input->packed;
+    if (dt == DT_F32 || (!packed && (dt == DT_Q8 || dt == DT_Q4))) {
+        if (nt > 1) matvec_batch_blocked(k, dt, w, x, out, n, d, nt, 0);
+        else if (dt == DT_Q8) k->dotv_q8_0(out, w, x, n, d);
+        else if (dt == DT_Q4) k->dotv_q4_0(out, w, x, n, d);
+        else k->dotv_f32(out, w, x, n, d);
+        return;
+    }
+
+    int small = dt == DT_Q8 || dt == DT_Q4;
+    int five = dt == DT_Q5_K;
+    size_t stride = small ? (size_t)(n / 32) * (dt == DT_Q4 ? 18 : 34) : k_stride(n, five);
+#ifdef _OPENMP
+    int min_work = k->threads <= 4 ? 1 << 17 : 1 << 19;
+#pragma omp parallel for schedule(static) num_threads(k->threads) if(k->threads > 1 && (int64_t)n * d >= min_work / nt)
+#endif
+    for (int j = 0; j < d; j++) {
+        const uint8_t *row = (const uint8_t *)w + (size_t)j * stride;
+        if (small) {
+            vnni_rows(out + j, d, row, packed, n, nt, dt == DT_Q4);
+        } else {
+            for (int t = 0; t < nt; t++)
+                out[(size_t)t * d + j] = packed ? vnni_row(row, packed + t * blocks, n, five)
+                                              : m->dot_k[five](row, x + (size_t)t * n, n, five);
+        }
+    }
 }
 
 static const float *layer_off(const float *base, int dt, long long n, long long rows, int l) {
@@ -796,11 +828,9 @@ static void stage_logits(Model *m) {
                          "model: packed F32 classifier to Q8_0 (%zu bytes)", bytes);
         }
     }
-    if (m->cls_q8) {
-        m->kern->dotv_q8_0(m->logits, m->cls_q8, m->x, m->dim, m->vocab);
-        return;
-    }
-    mv(m, m->logits, w->wcls, w->dt[PDT_WCLS], m->x, m->dim, m->vocab);
+    const void *weights = m->cls_q8 ? (const void *)m->cls_q8 : w->wcls;
+    project(m, m->logits, weights, m->cls_q8 ? DT_Q8 : w->dt[PDT_WCLS],
+            &(Input){.x = m->x}, m->dim, m->vocab, 1);
 }
 
 static const float *model_forward(void *st, int token, int pos) {
@@ -823,22 +853,24 @@ static const float *model_forward(void *st, int token, int pos) {
         stage_layer_view(m, l, &lw);
         Weights *w = &lw;
         k->rmsnorm(xb, x, w->layer_att_norm, dim, m->rms_epsilon);
-        mv(m, m->q, w->wq, w->dt[PDT_WQ], xb, dim, dim);
-        mv(m, m->k, w->wk, w->dt[PDT_WK], xb, dim, kv_dim);
-        mv(m, m->v, w->wv, w->dt[PDT_WV], xb, dim, kv_dim);
+        Input attn = {.x = xb};
+        project(m, m->q, w->wq, w->dt[PDT_WQ], &attn, dim, dim, 1);
+        project(m, m->k, w->wk, w->dt[PDT_WK], &attn, dim, kv_dim, 1);
+        project(m, m->v, w->wv, w->dt[PDT_WV], &attn, dim, kv_dim, 1);
         k->rope(m->q, m->n_heads, head, pos, m->rope_base);
         k->rope(m->k, m->n_kv, head, pos, m->rope_base);
 
         stage_kv_store(m, l, pos, m->k, m->v);
         stage_attention(m, l, pos, m->q, xb);
-        mv(m, xb2, w->wo, w->dt[PDT_WO], xb, dim, dim);
+        project(m, xb2, w->wo, w->dt[PDT_WO], &(Input){.x = xb}, dim, dim, 1);
         k->add(x, xb2, dim);
 
         k->rmsnorm(xb, x, w->layer_ffn_norm, dim, m->rms_epsilon);
-        mv(m, hb, w->w1, w->dt[PDT_W1], xb, dim, hidden);
-        mv(m, hb2, w->w3, w->dt[PDT_W3], xb, dim, hidden);
+        Input ffn = {.x = xb};
+        project(m, hb, w->w1, w->dt[PDT_W1], &ffn, dim, hidden, 1);
+        project(m, hb2, w->w3, w->dt[PDT_W3], &ffn, dim, hidden, 1);
         k->silu_mul(hb, hb, hb2, hidden);
-        mv(m, xb, w->w2, w->dt[PDT_W2], hb, hidden, dim);
+        project(m, xb, w->w2, w->dt[PDT_W2], &(Input){.x = hb}, hidden, dim, 1);
         k->add(x, xb, dim);
     }
     k->rmsnorm(x, x, m->w.rms_final, dim, m->rms_epsilon);
@@ -851,6 +883,11 @@ static int batch_reserve(Model *m, int n) {
     if (n <= m->batch_cap) return 0;
     if (n > PREFILL_BATCH_MAX) return -1;
     size_t dim = (size_t)m->dim, hidden = (size_t)m->hidden, kv_dim = (size_t)m->kv_dim;
+    if (m->input_blocks) {
+        KBlock *buf = realloc(m->k_input, m->input_blocks * n * sizeof(*buf));
+        if (!buf) return -1;
+        m->k_input = buf;
+    }
     free(m->bx);  m->bx = malloc(dim * n * 4);
     free(m->bxn); m->bxn = malloc(dim * n * 4);
     free(m->bqn); m->bqn = malloc(dim * n * 4);
@@ -861,9 +898,12 @@ static int batch_reserve(Model *m, int n) {
     free(m->bh1); m->bh1 = malloc(hidden * n * 4);
     free(m->bh3); m->bh3 = malloc(hidden * n * 4);
 
-    free(m->bsc); m->bsc = malloc((size_t)n * m->n_heads * m->seq_len * 4);
+    if (!m->kv_q8) {
+        free(m->bsc);
+        m->bsc = malloc((size_t)n * m->n_heads * m->seq_len * sizeof(float));
+    }
     if (!m->bx || !m->bxn || !m->bqn || !m->bo || !m->bq || !m->bkk || !m->bvv ||
-        !m->bh1 || !m->bh3 || !m->bsc) {
+        !m->bh1 || !m->bh3 || (!m->kv_q8 && !m->bsc)) {
         m->batch_cap = 0;
         return -1;
     }
@@ -876,15 +916,11 @@ static int model_forward_batch(void *st, const int *tokens, const int *positions
     Model *m = st;
     prism_kernels *k = m->kern;
 
-    if (!m->loaded || n < 1 || !tokens || !positions || !out_logits) return -1;
-    if (m->layers) return -1;
-
-    for (int i = 0; i < PDT_COUNT; i++)
-        if (m->w.dt[i] > 1) return -1;
+    if (!m->loaded || n < 1 || n > PREFILL_BATCH_MAX || !tokens || !positions || !out_logits) return -1;
+    if (m->layers && !m->gguf) return -1;
     if (seq_ids)
         for (int i = 0; i < n; i++)
             if (seq_ids[i] >= 0) return -1;
-    if (batch_reserve(m, n) != 0) return -1;
     for (int i = 0; i < n; i++) {
         if (tokens[i] < 0 || tokens[i] >= m->vocab) return -1;
         if (positions[i] < 0 || positions[i] >= m->seq_len) return -1;
@@ -897,6 +933,7 @@ static int model_forward_batch(void *st, const int *tokens, const int *positions
         have_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
     if (!have_avx2) return -1;
 #endif
+    if (batch_reserve(m, n) != 0) return -1;
 
     int dim = m->dim, hidden = m->hidden, head = m->head_size, kv_dim = m->kv_dim;
 
@@ -908,9 +945,10 @@ static int model_forward_batch(void *st, const int *tokens, const int *positions
         for (int t = 0; t < n; t++)
             k->rmsnorm(m->bxn + (size_t)t * dim, m->bx + (size_t)t * dim,
                        lw.layer_att_norm, dim, m->rms_epsilon);
-        matvec_batch_blocked(k, lw.dt[PDT_WQ], lw.wq, m->bxn, m->bq, dim, dim, n, 0);
-        matvec_batch_blocked(k, lw.dt[PDT_WK], lw.wk, m->bxn, m->bkk, dim, kv_dim, n, 0);
-        matvec_batch_blocked(k, lw.dt[PDT_WV], lw.wv, m->bxn, m->bvv, dim, kv_dim, n, 0);
+        Input attn = {.x = m->bxn};
+        project(m, m->bq, lw.wq, lw.dt[PDT_WQ], &attn, dim, dim, n);
+        project(m, m->bkk, lw.wk, lw.dt[PDT_WK], &attn, dim, kv_dim, n);
+        project(m, m->bvv, lw.wv, lw.dt[PDT_WV], &attn, dim, kv_dim, n);
 
         int upto[PREFILL_BATCH_MAX];
         for (int t = 0; t < n; t++) {
@@ -935,18 +973,19 @@ static int model_forward_batch(void *st, const int *tokens, const int *positions
                             upto[t], m->bqn + (size_t)t * dim);
         }
 
-        matvec_batch_blocked(k, lw.dt[PDT_WO], lw.wo, m->bqn, m->bo, dim, dim, n, 0);
+        project(m, m->bo, lw.wo, lw.dt[PDT_WO], &(Input){.x = m->bqn}, dim, dim, n);
         for (int t = 0; t < n; t++) k->add(m->bx + (size_t)t * dim, m->bo + (size_t)t * dim, dim);
 
         for (int t = 0; t < n; t++)
             k->rmsnorm(m->bxn + (size_t)t * dim, m->bx + (size_t)t * dim,
                        lw.layer_ffn_norm, dim, m->rms_epsilon);
-        matvec_batch_blocked(k, lw.dt[PDT_W1], lw.w1, m->bxn, m->bh1, dim, hidden, n, 0);
-        matvec_batch_blocked(k, lw.dt[PDT_W3], lw.w3, m->bxn, m->bh3, dim, hidden, n, 0);
+        Input ffn = {.x = m->bxn};
+        project(m, m->bh1, lw.w1, lw.dt[PDT_W1], &ffn, dim, hidden, n);
+        project(m, m->bh3, lw.w3, lw.dt[PDT_W3], &ffn, dim, hidden, n);
         for (int t = 0; t < n; t++)
             k->silu_mul(m->bh1 + (size_t)t * hidden, m->bh1 + (size_t)t * hidden,
                         m->bh3 + (size_t)t * hidden, hidden);
-        matvec_batch_blocked(k, lw.dt[PDT_W2], lw.w2, m->bh1, m->bo, hidden, dim, n, 0);
+        project(m, m->bo, lw.w2, lw.dt[PDT_W2], &(Input){.x = m->bh1}, hidden, dim, n);
         for (int t = 0; t < n; t++) k->add(m->bx + (size_t)t * dim, m->bo + (size_t)t * dim, dim);
     }
 
@@ -1050,24 +1089,76 @@ static int mod_init(prism_plugin *self, prism_host *host) {
     return host->provide(host, "model.llama2c.kv", &IFACE_KV, &M);
 }
 
+static int select_kernels(Model *m) {
+    prism_host *h = m->host;
+    const char *name = h->cfg(h, "kernels.active", "kernel.auto");
+    int automatic = !strcmp(name, "kernel.auto");
+    prism_service *wide = automatic ? h->require(h, "?kernel.avx512") : NULL;
+    prism_service *avx2 = automatic ? h->require(h, "?kernel.avx2") : NULL;
+    if (automatic) {
+        if (wide) name = "kernel.avx512";
+        else if (avx2) name = "kernel.avx2";
+        else if (h->require(h, "?kernel.sse2")) name = "kernel.sse2";
+        else name = "kernel.ref";
+    }
+    prism_service *ks = h->require(h, name);
+    if (!ks) return -1;
+    m->kern = (prism_kernels *)ks->iface;
+    int threads = m->kern->threads;
+    int use512 = !strcmp(name, "kernel.avx512");
+    m->dot_k[0] = m->dot_k[1] = use512 ? dot_k_avx512 :
+        !strcmp(name, "kernel.avx2") ? dot_k_avx2 :
+        !strcmp(name, "kernel.sse2") ? dot_k_sse2 : dot_k_ref;
+
+    int vnni = use512 && vnni_supported() && h->cfg_int(h, "kernels.vnni", 1);
+    if (wide && avx2) {
+        /* Compose a private table: a mixed GGUF can use several widths in one layer. */
+        static prism_kernels selected;
+        const prism_kernels *narrow = avx2->iface;
+        selected = *m->kern;
+        selected.dotv_q8_0 = narrow->dotv_q8_0;
+        if (threads > 1) {
+            selected.dotv_q4_0 = narrow->dotv_q4_0;
+            m->dot_k[0] = dot_k_avx2;
+        }
+        m->kern = &selected;
+    }
+    if (vnni) {
+        int width = m->w.dt[PDT_WCLS] != DT_F32 || (m->vocab >= 1024 && m->dim % 32 == 0)
+                        ? m->dim : 0;
+        for (int l = 0; l < (m->layers ? m->n_layers : 1); l++) {
+            for (int i = PDT_WQ; i <= PDT_W3; i++) {
+                int dt = m->layers ? m->layers[l].matrix[i - PDT_WQ].dtype : m->w.dt[i];
+                if (dt == DT_F32) continue;
+                int n = i == PDT_W2 ? m->hidden : m->dim;
+                if (n > width) width = n;
+            }
+        }
+        if (width) {
+            m->input_blocks = ((size_t)width + 255) / 256;
+            m->k_input = malloc(m->input_blocks * sizeof(KBlock));
+            if (!m->k_input) return -1;
+        }
+    }
+    h->log(h, PRISM_LOG_INFO, "model: %s threads=%d Q4_0=%s Q8_0=%s Q4_K=%s Q5_K=%s",
+           name, threads, vnni ? "vnni" : wide && avx2 && threads > 1 ? "kernel.avx2" : name,
+           vnni ? "vnni" : wide && avx2 ? "kernel.avx2" : name,
+           m->k_input ? "vnni" : m->dot_k[0] == dot_k_avx2 ? "kernel.avx2" : name,
+           m->k_input ? "vnni" : name);
+    return 0;
+}
+
 static int mod_start(prism_plugin *self) {
     (void)self;
     prism_host *h = M.host;
     if (!prism_is_active(h, "model.active", "model.llama2c", "model.llama2c")) return 0;
-    prism_service *ks = h->require(h, h->cfg(h, "kernels.active", "kernel.ref"));
-    if (!ks) return -1;
-    M.kern = (prism_kernels *)ks->iface;
-    const char *kernel = h->cfg(h, "kernels.active", "kernel.ref");
-    M.dot_k = !strcmp(kernel, "kernel.avx512") ? dot_k_avx512 :
-              !strcmp(kernel, "kernel.avx2") ? dot_k_avx2 :
-              !strcmp(kernel, "kernel.sse2") ? dot_k_sse2 : dot_k_ref;
     const char *path = h->cfg(h, "model.path", NULL);
     if (!path) {
         h->log(h, PRISM_LOG_ERROR, "model.llama2c: set model.path to a llama2.c, prism-pack, llama GGUF or .safetensors checkpoint");
         return -1;
     }
 
-    if (model_load_file(&M, path) != 0) {
+    if (model_load_file(&M, path) != 0 || select_kernels(&M) != 0) {
         model_unload(&M);
         return -1;
     }

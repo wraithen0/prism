@@ -46,6 +46,7 @@ struct prism_host {
     long (*cfg_int)(prism_host *h, const char *key, long def);
     double (*cfg_num)(prism_host *h, const char *key, double def);
     int (*provide)(prism_host *h, const char *service, const void *iface, void *state);
+    /* Prefix optional service names with '?' to probe without an error log. */
     prism_service *(*require)(prism_host *h, const char *service);
     int (*on)(prism_host *h, const char *topic, prism_event_fn fn, void *ud);
     void (*emit)(prism_host *h, const char *topic, void *data);

@@ -47,9 +47,11 @@ static int simd_start(prism_plugin *self) {
         host->log(host, PRISM_LOG_ERROR, "%s unavailable on this CPU; use kernel.ref", self->name);
         return -1;
     }
-    prism_service *ref = host->require(host, "kernel.ref");
-    if (!ref) return -1;
-    kernels = *(const prism_kernels *)ref->iface;
+    prism_service *base = NULL;
+    if (!strcmp(self->name, "kernel.avx512")) base = host->require(host, "?kernel.avx2");
+    if (!base) base = host->require(host, "kernel.ref");
+    if (!base) return -1;
+    kernels = *(const prism_kernels *)base->iface;
     kernels.dot_f32 = simd_dot;
     kernels.dotv_f32 = matvec;
     kernels.dotv_q8_0 = matvec_q8;

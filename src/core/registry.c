@@ -173,7 +173,6 @@ static void cfg_defaults(prism_config *c) {
         { "plugins.path",        "build/plugins"   },
         { "boot.plugins",        "*"               },
         { "log.level",           "info"            },
-        { "kernels.active",      "kernel.ref"      },
         { "kernels.threads",     "0"               },
         { "model.active",        "model.llama2c"   },
         { "tokenizer.active",    "tok.byte"        },
@@ -250,9 +249,11 @@ static int host_provide(prism_host *h, const char *service, const void *iface, v
 
 static prism_service *host_require(prism_host *h, const char *service) {
     prism_runtime *rt = h->ud;
+    int optional = service[0] == '?';
+    if (optional) service++;
     for (int i = 0; i < rt->n_services; i++)
         if (strcmp(rt->services[i].name, service) == 0) return &rt->services[i].svc;
-    host_log(h, PRISM_LOG_ERROR, "required service '%s' is not provided by any plugin", service);
+    if (!optional) host_log(h, PRISM_LOG_ERROR, "required service '%s' is not provided by any plugin", service);
     return NULL;
 }
 
@@ -497,6 +498,10 @@ prism_runtime *prism_boot_with_config(int argc, char **argv, unsigned flags,
         for (size_t i = 0; i < extra->n; i++)
             prism_cfg_set(&rt->cfg, extra->items[i].key, extra->items[i].val);
     cfg_load_argv(&rt->cfg, argc, argv);
+    if (!prism_cfg_get(&rt->cfg, "kernels.active", NULL)) {
+        const char *model = prism_cfg_get(&rt->cfg, "model.active", "");
+        prism_cfg_set(&rt->cfg, "kernels.active", !strcmp(model, "model.llama2c") ? "kernel.auto" : "kernel.ref");
+    }
 
     if (discover_plugins(rt) != 0) { free_runtime(rt); return NULL; }
 

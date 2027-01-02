@@ -116,12 +116,47 @@ static int write_gguf(const char *path, const char *arch, float rope_base, uint3
 }
 
 static prism_runtime *boot_model(const char *path, int backend) {
-    static char *names[] = {"kernel.ref", "kernel.avx2", "kernel.sse2", "kernel.avx512"};
+    static char *names[] = {"kernel.ref", "kernel.avx2", "kernel.sse2", "kernel.avx512",
+                            "kernel.auto", "kernel.avx512", "kernel.auto"};
     char *argv[] = {"test_gguf_weights", "--boot.plugins",
                     "kernel.ref,kernel.avx2,kernel.sse2,kernel.avx512,model.llama2c",
                     "--kernels.active", names[backend],
-                    "--model.path", (char *)path, "--log.level", "warn", NULL};
-    return prism_boot(9, argv);
+                    "--model.path", (char *)path, "--log.level", "warn",
+                    "--kernels.vnni", backend == 5 ? "0" : "1",
+                    "--model.kv_q8", backend == 6 ? "1" : "0", NULL};
+    return prism_boot(13, argv);
+}
+
+static void check_batch(const char *path, int backend) {
+    prism_runtime *rt = boot_model(path, backend);
+    assert(rt);
+    prism_host *h = prism_runtime_host(rt);
+    prism_service *s = h->require(h, "model.llama2c.v2");
+    const prism_model_iface_v2 *m = s->iface;
+    int ids[SEQ], pos[SEQ];
+    float expected[SEQ][VOCAB], actual[VOCAB];
+    for (int i = 0; i < SEQ; i++) {
+        ids[i] = (i * 13 + 7) % VOCAB;
+        pos[i] = i;
+        const float *result = m->forward(s->state, ids[i], i);
+        assert(result);
+        memcpy(expected[i], result, sizeof actual);
+    }
+    for (int chunk = 3; chunk <= SEQ; chunk = chunk == 3 ? 8 : chunk * 2) {
+        m->reset(s->state);
+        for (int start = 0; start < SEQ;) {
+            int n = chunk < SEQ - start ? chunk : SEQ - start;
+            assert(!m->forward_batch(s->state, ids + start, pos + start, NULL, n, actual));
+            start += n;
+            assert(!memcmp(actual, expected[start - 1], sizeof actual));
+            if (start < SEQ) {
+                const float *next = m->forward(s->state, ids[start], start);
+                assert(next && !memcmp(next, expected[start], sizeof actual));
+                start++;
+            }
+        }
+    }
+    prism_shutdown(rt);
 }
 
 static void last_logits(const char *path, int avx2, int shared, float out[VOCAB]) {
@@ -187,9 +222,15 @@ static void check_packed_down(const char *path, tent_t *down) {
         last_logits(path, 0, 1, actual);
         for (int i = 0; i < VOCAB; i++) assert(fabsf(actual[i] - expected[i]) < 1e-6f);
         if (t >= 2) {
-            for (int k = 1; k <= 3; k++) {
+            if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+                check_batch(path, 0);
+                check_batch(path, 1);
+                check_batch(path, 4);
+                check_batch(path, 6);
+            }
+            for (int k = 1; k <= 5; k++) {
                 if (k == 1 && !(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))) continue;
-                if (k == 3 && !__builtin_cpu_supports("avx512f")) continue;
+                if ((k == 3 || k == 5) && !__builtin_cpu_supports("avx512f")) continue;
                 last_logits(path, k, 1, actual);
                 for (int i = 0; i < VOCAB; i++) assert(fabsf(actual[i] - expected[i]) < 1e-4f);
             }
@@ -307,10 +348,9 @@ static void check_mixed_gguf(const char *path, const void *emb_q8) {
 }
 
 static void check_cli_error(const char *path) {
-    char *argv[] = {"test_gguf_cli", "--boot.plugins",
-                    "kernel.ref,model.llama2c,tok.byte,sampler.basic,loop.generate,io.cli",
-                    "--model.path", (char *)path, "--log.level", "warn", NULL};
-    prism_runtime *rt = prism_boot(7, argv);
+    /* Default discovery must start dense auto dispatch even with other model plugins installed. */
+    char *argv[] = {"test_gguf_cli", "--model.path", (char *)path, "--log.level", "warn", NULL};
+    prism_runtime *rt = prism_boot(5, argv);
     assert(rt);
     prism_host *h = prism_runtime_host(rt);
     prism_service *io = h->require(h, "io.cli");

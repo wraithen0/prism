@@ -180,14 +180,8 @@ static void matvec_dispatch(const prism_kernels *k, int dt, float *out,
     else k->dotv_f32(out, w, x, n, d);
 }
 
-static int matvec_pick_block(int d, int want, size_t row_bytes) {
+static int matvec_pick_block(int d, int want, size_t row_bytes, int threads) {
     int rb = want > 0 ? want : 64;
-#ifdef _OPENMP
-    int threads = omp_get_max_threads();
-#else
-    int threads = 1;
-#endif
-    if (threads < 1) threads = 1;
     while (rb > 16 && d / rb < threads * 2) rb /= 2;
     while (rb > 16 && (size_t)rb * row_bytes > 256u * 1024u) rb /= 2;
     if (rb > d) rb = d;
@@ -206,10 +200,11 @@ int matvec_batch_blocked(const prism_kernels *k, int dt, const void *W,
         return 0;
     }
 
-    const int rb = matvec_pick_block(d, row_block, row_bytes);
+    const int threads = k->threads > 0 ? k->threads : 1;
+    const int rb = matvec_pick_block(d, row_block, row_bytes, threads);
     const int nblk = (d + rb - 1) / rb;
 
-#pragma omp parallel for schedule(static) if (nblk > 1)
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1 && nblk > 1)
     for (int b = 0; b < nblk; b++) {
         int i0 = b * rb;
         int rows = d - i0 < rb ? d - i0 : rb;

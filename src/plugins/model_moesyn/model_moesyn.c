@@ -255,31 +255,13 @@ static int moe_init(prism_plugin *self, prism_host *host) {
 static int moe_start(prism_plugin *self) {
     (void)self;
     prism_host *h = M.host;
+    if (!prism_is_active(h, "model.active", "model.moesyn", "model.llama2c")) return 0;
     prism_service *ks = h->require(h, h->cfg(h, "kernels.active", "kernel.ref"));
     if (!ks) return -1;
     M.kern = (prism_kernels *)ks->iface;
-    int active = prism_is_active(h, "model.active", "model.moesyn", "model.llama2c");
     const char *path = h->cfg(h, "model.path", NULL);
     if (!path) {
-        if (!active) return 0;
         h->log(h, PRISM_LOG_ERROR, "model.moesyn: config 'model.path' is not set (trunk file)");
-        return -1;
-    }
-
-    int magic_ok = 1;
-    FILE *mf = fopen(path, "rb");
-    if (mf) {
-        uint32_t mg = 0;
-        if (fread(&mg, 4, 1, mf) == 1) magic_ok = (mg == MOESYN_MAGIC);
-        fclose(mf);
-    }
-    if (!magic_ok) {
-        if (!active) {
-            h->log(h, PRISM_LOG_INFO, "model.moesyn: %s is not a moesyn trunk — declining (model.active=%s)",
-                   path, h->cfg(h, "model.active", "model.llama2c"));
-            return 0;
-        }
-        h->log(h, PRISM_LOG_ERROR, "model.moesyn: %s: bad magic/header", path);
         return -1;
     }
     return moe_load(&M, path);

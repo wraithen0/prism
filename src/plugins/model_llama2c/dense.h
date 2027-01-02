@@ -29,7 +29,9 @@ typedef struct {
 typedef struct {
     prism_host *host;
     prism_kernels *kern;
-    float (*dot_k)(const uint8_t *, const float *, int, int);
+    float (*dot_k[2])(const uint8_t *, const float *, int, int);
+    struct KBlock *k_input;
+    size_t input_blocks;
     prism_model_meta meta;
     Weights w;
     float *x, *xb, *xb2, *hb, *hb2, *q, *k, *v, *att, *logits;

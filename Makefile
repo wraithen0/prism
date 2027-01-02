@@ -67,8 +67,9 @@ $(foreach p,$(PLUGINS),$(eval $(call PLUGIN_RULE,$(p))))
 
 $(BUILD)/prism_json.o: src/core/prism_json.h
 $(PLUGDIR)/libprism_io_http.so $(PLUGDIR)/libprism_model_llama2c.so: $(BUILD)/prism_json.o
-$(PLUGDIR)/libprism_model_llama2c.so: src/plugins/model_llama2c/dense.h
+$(PLUGDIR)/libprism_model_llama2c.so: src/plugins/model_llama2c/dense.h src/plugins/model_llama2c/vnni.h
 $(PLUGDIR)/libprism_kernel_sse2.so $(PLUGDIR)/libprism_kernel_avx512.so: src/plugins/kernel_simd.h
+$(BUILD)/test_simd: src/plugins/model_llama2c/vnni.h
 
 # Switching between plaintext and TLS builds must not reuse the other plugin.
 $(PLUGDIR)/libprism_io_http.so: $(wildcard src/plugins/io_http/*.h) $(BUILD)/.http-tls
